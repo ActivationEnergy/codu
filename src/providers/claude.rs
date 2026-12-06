@@ -245,7 +245,7 @@ fn resolve_project_purge_target(proj_dir: &Path) -> Option<String> {
                 .get("cwd")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
             {
                 return Some(cwd.to_string());
             }
@@ -636,7 +636,79 @@ impl Provider for ClaudeProvider {
             };
         };
 
-        let meta = match fs::symlink_metadata(path) {
+        if path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            || path
+                .to_string_lossy()
+                .split(['/', '\\'])
+                .any(|seg| seg == "." || seg == "..")
+        {
+            return ActionResult {
+                ok: false,
+                detail: "目标路径包含非法相对组件，拒绝删除".to_string(),
+            };
+        }
+
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            return ActionResult {
+                ok: false,
+                detail: "目标不是 .jsonl 会话文件，拒绝删除".to_string(),
+            };
+        }
+
+        let Some(file_name) = path.file_name() else {
+            return ActionResult {
+                ok: false,
+                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
+            };
+        };
+        let Some(proj_dir) = path.parent() else {
+            return ActionResult {
+                ok: false,
+                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
+            };
+        };
+        let Some(proj_name) = proj_dir.file_name() else {
+            return ActionResult {
+                ok: false,
+                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
+            };
+        };
+
+        let Ok(expected_projects) = self.root.join("projects").canonicalize() else {
+            return ActionResult {
+                ok: false,
+                detail: "无法解析 Claude projects 目录".to_string(),
+            };
+        };
+
+        let actual_projects = proj_dir.parent().and_then(|p| p.canonicalize().ok());
+        if actual_projects.as_ref() != Some(&expected_projects) {
+            return ActionResult {
+                ok: false,
+                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
+            };
+        }
+
+        let expected_proj_dir = expected_projects.join(proj_name);
+        let proj_is_real_dir = fs::symlink_metadata(&expected_proj_dir)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir());
+        let resolved_proj_parent = expected_proj_dir
+            .canonicalize()
+            .ok()
+            .and_then(|c| c.parent().map(Path::to_path_buf));
+
+        if !proj_is_real_dir || resolved_proj_parent.as_ref() != Some(&expected_projects) {
+            return ActionResult {
+                ok: false,
+                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
+            };
+        }
+
+        let target = expected_proj_dir.join(file_name);
+        let meta = match fs::symlink_metadata(&target) {
             Ok(meta) => meta,
             Err(err) => {
                 return ActionResult {
@@ -658,45 +730,20 @@ impl Provider for ClaudeProvider {
                 detail: "目标不是普通文件，拒绝删除".to_string(),
             };
         }
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            return ActionResult {
-                ok: false,
-                detail: "目标不是 .jsonl 会话文件，拒绝删除".to_string(),
-            };
-        }
 
-        let Ok(expected_projects) = self.root.join("projects").canonicalize() else {
-            return ActionResult {
-                ok: false,
-                detail: "无法解析 Claude projects 目录".to_string(),
-            };
-        };
-
-        let parent_is_real_dir = path
-            .parent()
-            .and_then(|p| fs::symlink_metadata(p).ok())
-            .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir());
-
-        let actual_projects = path
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.canonicalize().ok());
-        let resolved_projects = path
+        let resolved_projects = target
             .canonicalize()
             .ok()
             .and_then(|c| c.parent().and_then(|p| p.parent()).map(Path::to_path_buf));
 
-        if !parent_is_real_dir
-            || actual_projects.as_ref() != Some(&expected_projects)
-            || resolved_projects.as_ref() != Some(&expected_projects)
-        {
+        if resolved_projects.as_ref() != Some(&expected_projects) {
             return ActionResult {
                 ok: false,
                 detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
             };
         }
 
-        match fs::remove_file(path) {
+        match fs::remove_file(&target) {
             Ok(()) => ActionResult {
                 ok: true,
                 detail: String::new(),
@@ -807,14 +854,15 @@ impl Provider for ClaudeProvider {
     }
 
     fn purge_project(&self, target_path: &str, dry_run: bool) -> ActionResult {
-        if target_path.trim().is_empty() {
+        let trimmed = target_path.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') || !Path::new(trimmed).is_absolute() {
             return ActionResult {
                 ok: false,
-                detail: "缺少可清理的项目路径".to_string(),
+                detail: "缺少可清理的项目路径或路径无效".to_string(),
             };
         }
         let flag = if dry_run { "--dry-run" } else { "--yes" };
-        self.run_claude_command(&["purge", flag, target_path])
+        self.run_claude_command(&["purge", flag, trimmed])
     }
 }
 
@@ -1163,7 +1211,26 @@ mod tests {
                     .ok
             );
             assert!(target_file.exists());
+
+            // Trailing slash on symlinked file must still be refused as symlink/non-file.
+            let trailing_slash = PathBuf::from(format!("{}/", symlink_file.display()));
+            assert!(
+                !provider
+                    .delete_session(&make_session("linked-slash", Some(trailing_slash)), true)
+                    .ok
+            );
+            assert!(symlink_file.symlink_metadata().is_ok());
+            assert!(target_file.exists());
         }
+
+        // CurDir component inside path must be refused.
+        let dot_path = PathBuf::from(format!("{}/./valid.jsonl", proj.display()));
+        assert!(
+            !provider
+                .delete_session(&make_session("dot", Some(dot_path)), true)
+                .ok
+        );
+        assert!(valid_jsonl.exists());
 
         // Valid projects/<proj>/<id>.jsonl is deleted when allow_local_delete = true.
         let deleted = provider.delete_session(&valid_session, true);
@@ -1177,8 +1244,10 @@ mod tests {
         let projects = root.path().join("projects");
         let proj_with_cwd = projects.join("-Users-test-app");
         let proj_without_cwd = projects.join("-Users-test-nocwd");
+        let proj_flag_cwd = projects.join("-Users-test-flagcwd");
         fs::create_dir_all(&proj_with_cwd).unwrap();
         fs::create_dir_all(&proj_without_cwd).unwrap();
+        fs::create_dir_all(&proj_flag_cwd).unwrap();
         fs::create_dir_all(root.path().join("file-history")).unwrap();
         fs::create_dir_all(root.path().join("debug")).unwrap();
         fs::create_dir_all(root.path().join("cache")).unwrap();
@@ -1195,6 +1264,15 @@ mod tests {
         fs::write(
             proj_without_cwd.join("s2.jsonl"),
             format!("{}\n", json!({ "sessionId": "s2" })),
+        )
+        .unwrap();
+        fs::write(
+            proj_flag_cwd.join("s3.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({ "sessionId": "s3", "cwd": "--help" }),
+                json!({ "sessionId": "s4", "cwd": "relative/repo" })
+            ),
         )
         .unwrap();
 
@@ -1240,9 +1318,13 @@ mod tests {
         );
         assert_eq!(proj_by_name["-Users-test-nocwd"].action, "只读");
         assert_eq!(proj_by_name["-Users-test-nocwd"].purge_target, None);
+        assert_eq!(proj_by_name["-Users-test-flagcwd"].action, "只读");
+        assert_eq!(proj_by_name["-Users-test-flagcwd"].purge_target, None);
 
         assert!(!provider_no_bin.purge_project("/tmp/my-repo", true).ok);
         assert!(!provider_no_bin.purge_project("   ", true).ok);
+        assert!(!provider_no_bin.purge_project("--help", true).ok);
+        assert!(!provider_no_bin.purge_project("relative/repo", true).ok);
         assert!(provider_no_bin.resume_command(&make_session("s1", None)).is_err());
 
         #[cfg(unix)]
@@ -1291,6 +1373,9 @@ mod tests {
             let failed_dry = provider.purge_project("/tmp/fail-repo", true);
             assert!(!failed_dry.ok);
             assert!(failed_dry.detail.contains("dry-run error: unsupported"));
+
+            assert!(!provider.purge_project("--help", true).ok);
+            assert!(!provider.purge_project("relative/repo", false).ok);
 
             let logged = fs::read_to_string(&log_file).unwrap();
             let lines: Vec<&str> = logged.lines().collect();

@@ -117,6 +117,7 @@ pub struct TuiApp {
     pub data_provider_idx: Option<usize>,
     pub data_dir: Option<PathBuf>,
     pub data_entries: Vec<DataEntry>,
+    pub data_advice_cache: HashMap<usize, Vec<String>>,
     pub data_query: String,
     pub data_sort: DataSortKey,
     pub data_desc: bool,
@@ -162,6 +163,7 @@ impl TuiApp {
             data_provider_idx,
             data_dir,
             data_entries: Vec::new(),
+            data_advice_cache: HashMap::new(),
             data_query: String::new(),
             data_sort: DataSortKey::Size,
             data_desc: true,
@@ -258,12 +260,14 @@ impl TuiApp {
                 self.data_entries.clear();
                 return;
             };
-            let dir = self
-                .data_dir
-                .clone()
-                .unwrap_or_else(|| provider.root_dir());
+            let root = provider.root_dir();
+            let dir = self.data_dir.clone().unwrap_or_else(|| root.clone());
             match provider.list_data_entries(&dir) {
                 Ok(entries) => {
+                    if dir == root {
+                        self.data_advice_cache
+                            .insert(idx, provider.data_advice(&entries));
+                    }
                     self.data_entries = entries;
                 }
                 Err(err) => {
@@ -684,6 +688,12 @@ impl TuiApp {
                         } else {
                             "archived".to_string()
                         };
+                        if item.source == ProviderKind::Codex {
+                            item.path = None;
+                            item.size_bytes = None;
+                            item.size_error =
+                                Some("归档状态已变更，文件路径待刷新".to_string());
+                        }
                     }
                 }
                 Some(r) => {
@@ -696,6 +706,9 @@ impl TuiApp {
             }
         }
 
+        if ok_count > 0 {
+            self.data_advice_cache.clear();
+        }
         let mut parts = vec![format!("已归档/恢复 {ok_count} 个会话")];
         if fail_count > 0 {
             parts.push(format!("失败 {fail_count} 个（{last_err}）"));
@@ -790,6 +803,7 @@ impl TuiApp {
         if !deleted_keys.is_empty() {
             self.sessions.retain(|s| !deleted_keys.contains(&s.key()));
             self.marked.retain(|k| !deleted_keys.contains(k));
+            self.data_advice_cache.clear();
         }
 
         let new_visible_count = self.visible_sessions().len();
@@ -912,7 +926,25 @@ impl TuiApp {
             KeyCode::Char('R') => {
                 if let Some(idx) = self.data_provider_idx {
                     if let Some(provider) = self.providers.get(idx) {
-                        let lines = provider.data_advice(&self.data_entries);
+                        let root = provider.root_dir();
+                        let at_root = self
+                            .data_dir
+                            .as_deref()
+                            .is_none_or(|dir| dir == root.as_path());
+                        let lines = if at_root {
+                            let advice = provider.data_advice(&self.data_entries);
+                            self.data_advice_cache.insert(idx, advice.clone());
+                            advice
+                        } else if let Some(cached) = self.data_advice_cache.get(&idx) {
+                            cached.clone()
+                        } else {
+                            let advice = match provider.list_data_entries(&root) {
+                                Ok(entries) => provider.data_advice(&entries),
+                                Err(_) => provider.data_advice(&[]),
+                            };
+                            self.data_advice_cache.insert(idx, advice.clone());
+                            advice
+                        };
                         self.overlay = Some(Overlay::DataAdvice {
                             title: format!("{} 数据目录建议", provider.label()),
                             lines,
@@ -1059,6 +1091,7 @@ impl TuiApp {
         let visible_sessions_len = self.visible_sessions().len();
         self.clamp_session_selection(visible_sessions_len);
 
+        self.data_advice_cache.remove(&provider_idx);
         self.refresh_data_view();
         self.status_message = Some(format!(
             "已清理项目 {}（移除 {pruned_count} 条内存会话）：{}",
@@ -1843,8 +1876,16 @@ mod tests {
         fn list_data_entries(&self, directory: &Path) -> io::Result<Vec<DataEntry>> {
             Ok(self.data_map.get(directory).cloned().unwrap_or_default())
         }
-        fn data_advice(&self, _entries: &[DataEntry]) -> Vec<String> {
-            vec!["advice".to_string()]
+        fn data_advice(&self, entries: &[DataEntry]) -> Vec<String> {
+            let total: u64 = entries.iter().map(|e| e.size_bytes).sum();
+            let names: Vec<String> = entries
+                .iter()
+                .filter_map(|e| e.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            vec![
+                format!("total:{total}"),
+                format!("entries:{}", names.join(",")),
+            ]
         }
         fn purge_project(&self, target_path: &str, dry_run: bool) -> ActionResult {
             self.purge_calls
@@ -2274,6 +2315,112 @@ mod tests {
         assert!(
             data_rendered.contains("多工具数据根目录"),
             "data_rendered={data_rendered}"
+        );
+    }
+
+    #[test]
+    fn test_tui_data_advice_inside_subdirectory_uses_root_entries() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("codex");
+        let sessions_dir = root.join("sessions");
+        let year_dir = sessions_dir.join("2026");
+        fs::create_dir_all(&year_dir).unwrap();
+
+        let mut provider = MockProvider::new(ProviderKind::Codex, codex_caps(), root.clone());
+        provider.data_map.insert(
+            root.clone(),
+            vec![DataEntry {
+                source: ProviderKind::Codex,
+                path: sessions_dir.clone(),
+                kind: "目录",
+                size_bytes: 4096,
+                complete: true,
+                updated: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
+                description: "sessions".to_string(),
+                impact: String::new(),
+                basis: String::new(),
+                action: "会话".to_string(),
+                purge_target: None,
+            }],
+        );
+        provider.data_map.insert(
+            sessions_dir.clone(),
+            vec![DataEntry {
+                source: ProviderKind::Codex,
+                path: year_dir,
+                kind: "目录",
+                size_bytes: 128,
+                complete: true,
+                updated: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
+                description: "year".to_string(),
+                impact: String::new(),
+                basis: String::new(),
+                action: "只读".to_string(),
+                purge_target: None,
+            }],
+        );
+
+        let mut app = TuiApp::new(vec![Box::new(provider)], Vec::new(), false);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.data_dir.as_deref(), Some(root.as_path()));
+
+        // Enter sessions/ subdirectory, then press R: must report root-level advice, not 128B.
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.data_dir.as_deref(), Some(sessions_dir.as_path()));
+        app.handle_key(key(KeyCode::Char('R')));
+        match app.overlay.as_ref() {
+            Some(Overlay::DataAdvice { lines, .. }) => {
+                assert!(lines.contains(&"total:4096".to_string()), "lines={lines:?}");
+                assert!(
+                    lines.contains(&"entries:sessions".to_string()),
+                    "lines={lines:?}"
+                );
+            }
+            other => panic!("expected DataAdvice overlay, got {other:?}"),
+        }
+
+        // Also verify fallback when jumping directly into a subdirectory without visiting root first.
+        app.overlay = None;
+        app.data_advice_cache.clear();
+        app.handle_key(key(KeyCode::Char('R')));
+        match app.overlay.as_ref() {
+            Some(Overlay::DataAdvice { lines, .. }) => {
+                assert!(lines.contains(&"total:4096".to_string()), "lines={lines:?}");
+                assert!(
+                    lines.contains(&"entries:sessions".to_string()),
+                    "lines={lines:?}"
+                );
+            }
+            other => panic!("expected DataAdvice overlay from fallback, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_tui_codex_archive_clears_stale_path_and_size() {
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(MockProvider::new(
+            ProviderKind::Codex,
+            codex_caps(),
+            PathBuf::from("/tmp/codex"),
+        ))];
+        let mut session = make_session(
+            ProviderKind::Codex,
+            "codex-1",
+            300,
+            Some(2048),
+            "codex-session",
+            "/tmp/project",
+        );
+        session.path = Some(PathBuf::from("/tmp/codex/sessions/2026/rollout-1.jsonl"));
+
+        let mut app = TuiApp::new(providers, vec![session], false);
+        app.handle_key(key(KeyCode::Char('a')));
+
+        assert_eq!(app.sessions[0].state, "archived");
+        assert_eq!(app.sessions[0].path, None);
+        assert_eq!(app.sessions[0].size_bytes, None);
+        assert_eq!(
+            app.sessions[0].size_error.as_deref(),
+            Some("归档状态已变更，文件路径待刷新")
         );
     }
 }

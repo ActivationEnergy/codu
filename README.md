@@ -23,7 +23,7 @@
 
 | 项目 | 要求 |
 | --- | --- |
-| Rust 工具链（源码构建） | Rust 1.85+（2024 edition）与 `cargo` |
+| Rust 工具链（源码构建） | Rust 1.88+（2024 edition）与 `cargo` |
 | 本地工具（按需） | `codex`、`agy`、`claude` 中的任意一个或多个 |
 | 交互终端 | 支持 ANSI/UTF-8 的 macOS、Linux 或 Windows Terminal |
 
@@ -140,13 +140,13 @@ Usage: codu [OPTIONS] [DIRECTORY]
 ## 数据来源与环境变量
 
 - **Codex**：优先连接共享 app-server Unix WebSocket（`$CODEX_HOME/app-server-control/app-server-control.sock`），失败时启动临时 `codex app-server`（JSONL stdio），仍不可用时回退扫描 `sessions/` 与 `archived_sessions/`。
-- **AGY**：扫描 `$AGY_HOME/brain/<id>`（默认 `~/.gemini/antigravity/brain`），解析 `.system_generated/logs/transcript.jsonl`（必要时回退 `transcript_full.jsonl`）。
+- **AGY**：扫描 `$AGY_HOME/brain/<id>`（默认 `~/.gemini/antigravity-cli/brain`），解析 `.system_generated/logs/transcript.jsonl`（必要时回退 `transcript_full.jsonl`）。
 - **Claude Code**：扫描 `$CLAUDE_HOME/projects/<encoded-proj>/*.jsonl`（默认 `~/.claude/projects`），读取摘要、工作目录与首条用户消息。
 
 | 环境变量 | 用途 |
 | --- | --- |
 | `CODEX_HOME` / `CODEX_BIN` | 覆盖 Codex 数据目录（默认 `~/.codex`）或 `codex` 可执行文件 |
-| `AGY_HOME` / `AGY_BIN` | 覆盖 AGY 数据目录（默认 `~/.gemini/antigravity`）或 `agy` 可执行文件 |
+| `AGY_HOME` / `AGY_BIN` | 覆盖 AGY 数据目录（默认 `~/.gemini/antigravity-cli`）或 `agy` 可执行文件 |
 | `CLAUDE_HOME` / `CLAUDE_BIN` | 覆盖 Claude Code 数据目录（默认 `~/.claude`）或 `claude` 可执行文件 |
 | `CODU_TIMEOUT` | 非交互子进程与 app-server 操作超时秒数；默认 `30` |
 

@@ -23,7 +23,7 @@ This is an unofficial community project and is not affiliated with OpenAI, Googl
 
 | Component | Requirement |
 | --- | --- |
-| Rust toolchain (building from source) | Rust 1.85+ (2024 edition) and `cargo` |
+| Rust toolchain (building from source) | Rust 1.88+ (2024 edition) and `cargo` |
 | Local AI tools (any subset) | `codex`, `agy`, and/or `claude` |
 | Interactive terminal | ANSI/UTF-8 terminal on macOS, Linux, or Windows Terminal |
 
@@ -140,13 +140,13 @@ Delete confirmation rules:
 ## Data sources & environment variables
 
 - **Codex**: connects to the shared app-server Unix WebSocket (`$CODEX_HOME/app-server-control/app-server-control.sock`) first, falls back to a temporary `codex app-server` over JSONL stdio, and finally falls back to scanning `sessions/` and `archived_sessions/`.
-- **AGY**: scans `$AGY_HOME/brain/<id>` (default `~/.gemini/antigravity/brain`), reading `.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl` when truncated).
+- **AGY**: scans `$AGY_HOME/brain/<id>` (default `~/.gemini/antigravity-cli/brain`), reading `.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl` when truncated).
 - **Claude Code**: scans `$CLAUDE_HOME/projects/<encoded-proj>/*.jsonl` (default `~/.claude/projects`) for summaries, working directories, and initial user prompts.
 
 | Environment variable | Purpose |
 | --- | --- |
 | `CODEX_HOME` / `CODEX_BIN` | Override Codex data directory (default `~/.codex`) or `codex` executable |
-| `AGY_HOME` / `AGY_BIN` | Override AGY data directory (default `~/.gemini/antigravity`) or `agy` executable |
+| `AGY_HOME` / `AGY_BIN` | Override AGY data directory (default `~/.gemini/antigravity-cli`) or `agy` executable |
 | `CLAUDE_HOME` / `CLAUDE_BIN` | Override Claude Code data directory (default `~/.claude`) or `claude` executable |
 | `CODU_TIMEOUT` | Timeout in seconds for non-interactive provider operations; default `30` |
 

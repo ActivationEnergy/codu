@@ -202,9 +202,11 @@ fn valid_existing_dir(candidate: &str) -> Option<String> {
 
 fn extract_after_label<'a>(line: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     let trimmed = line.trim();
-    let lower = trimmed.to_lowercase();
     for prefix in prefixes {
-        if lower.starts_with(prefix) {
+        if trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
             return Some(trimmed[prefix.len()..].trim());
         }
     }
@@ -502,7 +504,44 @@ impl Provider for AgyProvider {
             };
         };
 
-        let meta = match fs::symlink_metadata(path) {
+        if path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            || path
+                .to_string_lossy()
+                .split(['/', '\\'])
+                .any(|seg| seg == "." || seg == "..")
+        {
+            return ActionResult {
+                ok: false,
+                detail: "目标路径包含非法相对组件，拒绝删除".to_string(),
+            };
+        }
+
+        let Some(file_name) = path.file_name() else {
+            return ActionResult {
+                ok: false,
+                detail: "目标路径不在 AGY brain/ 目录内，拒绝删除".to_string(),
+            };
+        };
+
+        let Ok(expected_parent) = self.root.join("brain").canonicalize() else {
+            return ActionResult {
+                ok: false,
+                detail: "无法解析 AGY brain 目录".to_string(),
+            };
+        };
+
+        let actual_parent = path.parent().and_then(|p| p.canonicalize().ok());
+        if actual_parent.as_ref() != Some(&expected_parent) {
+            return ActionResult {
+                ok: false,
+                detail: "目标路径不在 AGY brain/ 目录内，拒绝删除".to_string(),
+            };
+        }
+
+        let target = expected_parent.join(file_name);
+        let meta = match fs::symlink_metadata(&target) {
             Ok(meta) => meta,
             Err(err) => {
                 return ActionResult {
@@ -525,29 +564,19 @@ impl Provider for AgyProvider {
             };
         }
 
-        let Ok(expected_parent) = self.root.join("brain").canonicalize() else {
-            return ActionResult {
-                ok: false,
-                detail: "无法解析 AGY brain 目录".to_string(),
-            };
-        };
-
-        let actual_parent = path.parent().and_then(|p| p.canonicalize().ok());
-        let resolved_parent = path
+        let resolved_parent = target
             .canonicalize()
             .ok()
             .and_then(|c| c.parent().map(Path::to_path_buf));
 
-        if actual_parent.as_ref() != Some(&expected_parent)
-            || resolved_parent.as_ref() != Some(&expected_parent)
-        {
+        if resolved_parent.as_ref() != Some(&expected_parent) {
             return ActionResult {
                 ok: false,
                 detail: "目标路径不在 AGY brain/ 目录内，拒绝删除".to_string(),
             };
         }
 
-        match fs::remove_dir_all(path) {
+        match fs::remove_dir_all(&target) {
             Ok(()) => ActionResult {
                 ok: true,
                 detail: String::new(),
@@ -910,7 +939,21 @@ mod tests {
             assert!(!link_res.ok);
             assert!(symlink_conv.symlink_metadata().is_ok());
             assert!(marker.exists());
+
+            // Trailing slash on symlinked dir must still be caught as a symlink.
+            let trailing_slash = PathBuf::from(format!("{}/", symlink_conv.display()));
+            let trailing_res =
+                provider.delete_session(&make_session("linked-slash", Some(trailing_slash)), true);
+            assert!(!trailing_res.ok);
+            assert!(symlink_conv.symlink_metadata().is_ok());
+            assert!(marker.exists());
         }
+
+        // CurDir component inside path must also be refused.
+        let dot_path = PathBuf::from(format!("{}/./valid-uuid", brain.display()));
+        let dot_res = provider.delete_session(&make_session("dot-uuid", Some(dot_path)), true);
+        assert!(!dot_res.ok);
+        assert!(valid_conv.exists());
 
         // Valid brain/<uuid> dir is deleted when allow_local_delete = true.
         let deleted = provider.delete_session(&valid_session, true);
@@ -951,5 +994,15 @@ mod tests {
         let advice = provider.data_advice(&entries);
         assert!(!advice.is_empty());
         assert!(advice.iter().any(|line| line.contains("brain/")));
+    }
+
+    #[test]
+    fn test_extract_after_label_handles_non_ascii_without_panic() {
+        assert_eq!(extract_after_label("İstanbul", &["working directory:"]), None);
+        assert_eq!(extract_after_label("中文前缀内容", &["cwd:"]), None);
+        assert_eq!(
+            extract_after_label("  CWD:  /tmp/proj  ", &["cwd:"]),
+            Some("/tmp/proj")
+        );
     }
 }

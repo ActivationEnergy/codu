@@ -455,6 +455,11 @@ impl AppServerClient {
                                 format_secs(request_timeout)
                             ))));
                         }
+                        Err(tungstenite::Error::Io(err))
+                            if err.kind() == ErrorKind::Interrupted =>
+                        {
+                            continue;
+                        }
                         Err(tungstenite::Error::ConnectionClosed)
                         | Err(tungstenite::Error::AlreadyClosed) => {
                             return Err(AppServerError(format!("{method}: WebSocket closed")));

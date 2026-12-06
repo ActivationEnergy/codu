@@ -78,7 +78,7 @@ pub fn write_json<W: Write>(out: &mut W, sessions: &[Session]) -> io::Result<()>
         })
         .collect();
 
-    serde_json::to_writer_pretty(&mut *out, &records).map_err(io::Error::other)?;
+    serde_json::to_writer_pretty(&mut *out, &records).map_err(io::Error::from)?;
     out.write_all(b"\n")
 }
 
@@ -312,6 +312,25 @@ mod tests {
         assert_eq!(second["size_bytes"], 0);
         assert!(second["size_error"].is_null());
         assert_eq!(second["path"], "/tmp/brain/sid-2");
+    }
+
+    #[test]
+    fn test_write_json_preserves_broken_pipe() {
+        struct BrokenPipeWriter;
+
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sessions = sample_sessions();
+        let err = write_json(&mut BrokenPipeWriter, &sessions).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]
