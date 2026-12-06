@@ -1,8 +1,0 @@
-#!/usr/bin/env python3
-"""Run codu directly from a source checkout."""
-
-from codu import main
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
