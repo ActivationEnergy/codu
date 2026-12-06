@@ -1,9 +1,11 @@
+pub mod agy;
 pub mod codex;
 
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, ProviderCapabilities, ProviderKind, Session,
 };
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 /// Unified interface implemented by each local session provider (`codex`, `agy`, `claude`).
 pub trait Provider: Send + Sync {
@@ -62,6 +64,86 @@ pub fn deduplicate_sources(sources: &[ProviderKind]) -> Vec<ProviderKind> {
         }
     }
     out
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    let mut comps = path.components();
+    if let Some(Component::Normal(first)) = comps.next()
+        && first == "~"
+        && let Some(home) = home_dir()
+    {
+        let mut expanded = home;
+        for comp in comps {
+            expanded.push(comp);
+        }
+        return expanded;
+    }
+    path.to_path_buf()
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{binary}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a provider root directory from `env_var` or default relative components under `$HOME`.
+pub(crate) fn resolve_home_root(env_var: &str, default_parts: &[&str]) -> PathBuf {
+    if let Some(val) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+        return expand_tilde(Path::new(&val));
+    }
+    let mut root = home_dir().unwrap_or_default();
+    for part in default_parts {
+        root.push(part);
+    }
+    root
+}
+
+/// Resolve a provider CLI binary from `env_var` or by searching `PATH`.
+pub(crate) fn resolve_binary(env_var: &str, binary_name: &str) -> Option<PathBuf> {
+    std::env::var_os(env_var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| find_in_path(binary_name))
 }
 
 #[cfg(test)]
