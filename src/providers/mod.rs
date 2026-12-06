@@ -2,6 +2,10 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 
+pub use agy::AgyProvider;
+pub use claude::ClaudeProvider;
+pub use codex::CodexProvider;
+
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, ProviderCapabilities, ProviderKind, Session,
 };
