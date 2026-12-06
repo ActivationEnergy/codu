@@ -1,3 +1,5 @@
+pub mod codex;
+
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, ProviderCapabilities, ProviderKind, Session,
 };
