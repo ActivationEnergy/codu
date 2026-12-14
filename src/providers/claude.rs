@@ -714,7 +714,7 @@ fn extract_agent_cwd(obj: &Map<String, Value>) -> Option<String> {
 fn extract_agent_running_status(obj: &Map<String, Value>) -> String {
     for key in ["status", "state"] {
         if let Some(raw) = obj.get(key).and_then(Value::as_str) {
-            let normalized = raw.trim().to_ascii_lowercase();
+            let normalized = sanitize_single_line(raw).to_ascii_lowercase();
             if !normalized.is_empty() {
                 return if normalized == "idle" {
                     "running".to_string()
@@ -725,6 +725,11 @@ fn extract_agent_running_status(obj: &Map<String, Value>) -> String {
         }
     }
     "running".to_string()
+}
+
+fn sanitize_multiline_lines(raw: &str) -> String {
+    let lines: Vec<String> = raw.lines().map(sanitize_single_line).collect();
+    lines.join("\n").trim().to_string()
 }
 
 fn parse_claude_agents_output(raw_stdout: &str) -> ClaudeAgentsParse {
@@ -893,7 +898,10 @@ impl ClaudeProvider {
         }
         self.raw_claude_config_dir.as_deref().is_some_and(|raw| {
             let s = raw.to_string_lossy();
-            s == "~" || s.starts_with("~/") || s.starts_with("~\\")
+            s == "~"
+                || s.starts_with("~/")
+                || s.starts_with("~\\")
+                || !Path::new(raw).is_absolute()
         })
     }
 
@@ -957,10 +965,47 @@ impl ClaudeProvider {
             };
         }
 
-        parse_claude_agents_output(&out.stdout)
+        let parsed = parse_claude_agents_output(&out.stdout);
+        if out.stdout_truncated {
+            return match parsed {
+                ClaudeAgentsParse::EmptyValid => ClaudeAgentsParse::IncompleteOrFailed {
+                    active_by_id: HashMap::new(),
+                    active_cwds: HashSet::new(),
+                    reason: "claude agents --json 输出超过上限被截断".to_string(),
+                },
+                ClaudeAgentsParse::FullValid {
+                    active_by_id,
+                    active_cwds,
+                }
+                | ClaudeAgentsParse::IncompleteOrFailed {
+                    active_by_id,
+                    active_cwds,
+                    ..
+                } => ClaudeAgentsParse::IncompleteOrFailed {
+                    active_by_id,
+                    active_cwds,
+                    reason: "claude agents --json 输出超过上限被截断".to_string(),
+                },
+            };
+        }
+        if !out.stdout_complete {
+            return match parsed {
+                ClaudeAgentsParse::IncompleteOrFailed {
+                    active_by_id,
+                    active_cwds,
+                    reason,
+                } => ClaudeAgentsParse::IncompleteOrFailed {
+                    active_by_id,
+                    active_cwds,
+                    reason: format!("{reason}（标准输出未完整结束）"),
+                },
+                other => other,
+            };
+        }
+        parsed
     }
 
-    fn run_claude_command(&self, args: &[&str]) -> ActionResult {
+    fn run_claude_command(&self, args: &[&str], preserve_newlines: bool) -> ActionResult {
         let Some(ref bin) = self.bin else {
             return ActionResult::err("找不到 claude 命令");
         };
@@ -973,21 +1018,31 @@ impl ClaudeProvider {
             self.timeout,
         ) {
             Ok(out) => out,
-            Err(err) => return ActionResult::err(err),
+            Err(err) => return ActionResult::err(normalize_text(&strip_ansi_escapes(&err))),
         };
 
         if out.success {
-            let detail = if !out.stdout.trim().is_empty() {
-                out.stdout.trim().to_string()
+            let sanitize = |raw: &str| {
+                if preserve_newlines {
+                    sanitize_multiline_lines(raw)
+                } else {
+                    normalize_text(&strip_ansi_escapes(raw))
+                }
+            };
+            let stdout_clean = sanitize(&out.stdout);
+            let detail = if !stdout_clean.is_empty() {
+                stdout_clean
             } else {
-                out.stderr.trim().to_string()
+                sanitize(&out.stderr)
             };
             ActionResult::ok(detail)
         } else {
-            let detail = if !out.stderr.trim().is_empty() {
-                out.stderr.trim().to_string()
-            } else if !out.stdout.trim().is_empty() {
-                out.stdout.trim().to_string()
+            let stderr_clean = normalize_text(&strip_ansi_escapes(&out.stderr));
+            let stdout_clean = normalize_text(&strip_ansi_escapes(&out.stdout));
+            let detail = if !stderr_clean.is_empty() {
+                stderr_clean
+            } else if !stdout_clean.is_empty() {
+                stdout_clean
             } else {
                 format!("claude 返回状态码 {}", out.exit_code.unwrap_or(-1))
             };
@@ -1488,7 +1543,7 @@ impl Provider for ClaudeProvider {
         }
 
         let flag = if dry_run { "--dry-run" } else { "--yes" };
-        self.run_claude_command(&["purge", flag, trimmed])
+        self.run_claude_command(&["purge", flag, trimmed], dry_run)
     }
 }
 
@@ -2853,7 +2908,7 @@ exit 1
         let mut tilde_provider = ClaudeProvider::from_test_env(
             None,
             Some(OsStr::new("~/.claude-tilde-test")),
-            Some(fake_claude),
+            Some(fake_claude.clone()),
         );
         tilde_provider.root = root.path().to_path_buf();
         tilde_provider.cli_root_override = Some(root.path().to_path_buf());
@@ -2872,5 +2927,133 @@ exit 1
             logged_env.contains(&format!("agents|{}", root.path().display())),
             "expanded CLAUDE_CONFIG_DIR must be passed to claude subprocess: {logged_env}"
         );
+
+        // 6) Relative `CLAUDE_CONFIG_DIR` also passes canonical root to subprocesses and resume_env.
+        let mut rel_provider = ClaudeProvider::from_test_env(
+            None,
+            Some(OsStr::new("./rel-claude-dir")),
+            Some(fake_claude),
+        );
+        rel_provider.root = root.path().to_path_buf();
+        rel_provider.cli_root_override = Some(root.path().to_path_buf());
+        assert!(rel_provider.needs_expanded_claude_config_dir());
+        assert_eq!(
+            rel_provider.resume_env(),
+            vec![(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                root.path().to_path_buf()
+            )]
+        );
+        let _ = fs::remove_file(&env_log);
+        let _ = rel_provider.probe_claude_agents(Duration::from_secs(2));
+        let rel_logged_env = fs::read_to_string(&env_log).unwrap();
+        assert!(
+            rel_logged_env.contains(&format!("agents|{}", root.path().display())),
+            "relative CLAUDE_CONFIG_DIR must pass canonical root to subprocess: {rel_logged_env}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_claude_sanitization_and_truncated_or_incomplete_agents_probe() {
+        // 1) extract_agent_running_status sanitizes ANSI & control characters.
+        let dirty_obj: Map<String, Value> = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "status": "busy\x1b[31m\n\x07"
+        }))
+        .unwrap();
+        assert_eq!(extract_agent_running_status(&dirty_obj), "busy");
+
+        let only_ansi_obj: Map<String, Value> = serde_json::from_value(json!({
+            "sessionId": "s2",
+            "status": "\x1b[31m\t\n"
+        }))
+        .unwrap();
+        assert_eq!(extract_agent_running_status(&only_ansi_obj), "running");
+
+        // 2) run_claude_command preserves sanitized newlines for dry-run, collapses for --yes and errors.
+        let dir = TempDir::new().unwrap();
+        let mode_file = dir.path().join("cmd_mode.txt");
+        let script = write_executable_script(
+            &dir,
+            "fake-claude-sanitize.sh",
+            &format!(
+                r#"#!/bin/sh
+mode=$(cat "{mode_file}" 2>/dev/null || echo "")
+if [ "$1" = "agents" ]; then
+    if [ "$mode" = "trunc" ]; then
+        printf '[{{"sessionId":"s1","status":"running"}}]'
+        head -c 16778240 /dev/zero | tr '\0' ' '
+        printf '\n'
+        exit 0
+    fi
+    if [ "$mode" = "incomplete_empty" ]; then
+        sh -c 'sleep 3' 2>/dev/null &
+        exit 0
+    fi
+    printf '[]\n'
+    exit 0
+fi
+if [ "$mode" = "dry_ansi" ]; then
+    printf "\033[31mline one\033[0m\r\t\nline\033]0;osc\007 two\n"
+    exit 0
+fi
+if [ "$mode" = "yes_ansi" ]; then
+    printf "\033[31mpurged\033[0m\nline\t2\n"
+    exit 0
+fi
+if [ "$mode" = "err_ansi" ]; then
+    printf "\033[31mfatal\nerror\033[0m\tline\n" >&2
+    exit 1
+fi
+exit 0
+"#,
+                mode_file = mode_file.display()
+            ),
+        );
+        let provider = ClaudeProvider::with_test_cli_config(
+            dir.path().to_path_buf(),
+            Some(script),
+            Duration::from_secs(5),
+            true,
+        );
+
+        fs::write(&mode_file, "dry_ansi").unwrap();
+        let dry_res = provider.purge_project("/tmp/proj", true);
+        assert!(dry_res.ok);
+        assert_eq!(dry_res.detail, "line one\nline two");
+
+        fs::write(&mode_file, "yes_ansi").unwrap();
+        let yes_res = provider.purge_project("/tmp/proj", false);
+        assert!(yes_res.ok);
+        assert_eq!(yes_res.detail, "purged line 2");
+
+        fs::write(&mode_file, "err_ansi").unwrap();
+        let err_dry_res = provider.purge_project("/tmp/proj", true);
+        assert!(!err_dry_res.ok);
+        assert_eq!(err_dry_res.detail, "fatal error line");
+
+        // 3) Truncated (>16 MiB) valid JSON array must still return IncompleteOrFailed.
+        fs::write(&mode_file, "trunc").unwrap();
+        match provider.probe_claude_agents(Duration::from_secs(5)) {
+            ClaudeAgentsParse::IncompleteOrFailed {
+                active_by_id,
+                reason,
+                ..
+            } => {
+                assert!(reason.contains("截断"), "reason={reason}");
+                assert!(active_by_id.contains_key("s1"));
+            }
+            other => panic!("expected IncompleteOrFailed on truncated JSON, got {other:?}"),
+        }
+
+        // 4) Incomplete empty stdout (!stdout_complete) must return IncompleteOrFailed.
+        fs::write(&mode_file, "incomplete_empty").unwrap();
+        match provider.probe_claude_agents(Duration::from_secs(5)) {
+            ClaudeAgentsParse::IncompleteOrFailed { reason, .. } => {
+                assert!(reason.contains("未完整结束"), "reason={reason}");
+            }
+            other => panic!("expected IncompleteOrFailed on incomplete empty stdout, got {other:?}"),
+        }
     }
 }

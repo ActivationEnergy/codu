@@ -420,14 +420,15 @@ impl TuiApp {
     }
 
     /// Refresh the current Data view entries (virtual provider roots or current directory).
-    pub fn refresh_data_view(&mut self) {
+    pub fn refresh_data_view(&mut self) -> Result<(), String> {
         if let Some(idx) = self.data_provider_idx {
             let Some(provider) = self.providers.get(idx) else {
                 self.data_entries.clear();
-                return;
+                return Ok(());
             };
             let root = provider.root_dir();
             let dir = self.data_dir.clone().unwrap_or_else(|| root.clone());
+            let mut result = Ok(());
             match provider.list_data_entries(&dir) {
                 Ok(entries) => {
                     if dir == root {
@@ -438,17 +439,28 @@ impl TuiApp {
                 }
                 Err(err) => {
                     self.data_entries.clear();
-                    self.status_message = Some(format!("读取目录失败：{err}"));
+                    let msg = format!("读取目录失败：{err}");
+                    self.status_message = Some(msg.clone());
+                    result = Err(msg);
                 }
             }
             let count = self.visible_data_entries().len();
             self.clamp_data_selection(count);
+            result
         } else {
             let mut roots = Vec::with_capacity(self.providers.len());
             for (idx, provider) in self.providers.iter().enumerate() {
                 let root = provider.root_dir();
                 let (size_bytes, complete, updated, status) = if root.exists() {
-                    let (size, ok) = data_size(&root, &mut HashSet::new());
+                    let measure_root = if fs::symlink_metadata(&root)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                        && fs::metadata(&root).is_ok_and(|m| m.is_dir())
+                    {
+                        fs::canonicalize(&root).unwrap_or_else(|_| root.clone())
+                    } else {
+                        root.clone()
+                    };
+                    let (size, ok) = data_size(&measure_root, &mut HashSet::new());
                     let mtime = fs::metadata(&root)
                         .and_then(|m| m.modified())
                         .map(DateTime::<Utc>::from)
@@ -477,6 +489,7 @@ impl TuiApp {
             self.virtual_roots = roots;
             let count = self.visible_virtual_roots().len();
             self.clamp_data_selection(count);
+            Ok(())
         }
     }
 
@@ -532,8 +545,9 @@ impl TuiApp {
                 }
                 ActiveView::Data => {
                     self.data_advice_cache.clear();
-                    self.refresh_data_view();
-                    self.status_message = Some("已刷新数据目录".to_string());
+                    if self.refresh_data_view().is_ok() {
+                        self.status_message = Some("已刷新数据目录".to_string());
+                    }
                 }
             }
             return;
@@ -544,7 +558,7 @@ impl TuiApp {
             KeyCode::Tab if !has_cmd_mod => {
                 self.view = match self.view {
                     ActiveView::Sessions => {
-                        self.refresh_data_view();
+                        let _ = self.refresh_data_view();
                         ActiveView::Data
                     }
                     ActiveView::Data => ActiveView::Sessions,
@@ -1415,7 +1429,7 @@ impl TuiApp {
                         self.data_query.clear();
                         self.data_selected = 0;
                         self.data_offset = 0;
-                        self.refresh_data_view();
+                        let _ = self.refresh_data_view();
                     }
                 } else {
                     let entries = self.visible_data_entries();
@@ -1425,7 +1439,7 @@ impl TuiApp {
                             self.data_query.clear();
                             self.data_selected = 0;
                             self.data_offset = 0;
-                            self.refresh_data_view();
+                            let _ = self.refresh_data_view();
                         } else {
                             self.overlay = Some(Overlay::DataDetail(entry.clone()));
                         }
@@ -1515,7 +1529,7 @@ impl TuiApp {
                 self.data_query.clear();
                 self.data_selected = 0;
                 self.data_offset = 0;
-                self.refresh_data_view();
+                let _ = self.refresh_data_view();
                 if let Some(pos) = self
                     .visible_virtual_roots()
                     .iter()
@@ -1537,7 +1551,7 @@ impl TuiApp {
         self.data_query.clear();
         self.data_selected = 0;
         self.data_offset = 0;
-        self.refresh_data_view();
+        let _ = self.refresh_data_view();
 
         if let Some(pos) = self
             .visible_data_entries()
@@ -1663,13 +1677,17 @@ impl TuiApp {
         self.clamp_session_selection(visible_sessions_len);
 
         self.data_advice_cache.remove(&provider_idx);
-        self.refresh_data_view();
+        let refresh_res = self.refresh_data_view();
         self.pending_refresh = Some(RefreshTarget::Single(ProviderKind::Claude));
-        self.status_message = Some(format!(
+        let mut status = format!(
             "已清理项目 {}（移除 {pruned_count} 条内存会话）：{}",
             shorten_home(target_path),
             res.detail
-        ));
+        );
+        if let Err(err) = refresh_res {
+            status.push_str(&format!("（{err}）"));
+        }
+        self.status_message = Some(status);
     }
 
     /// Render the complete TUI frame using `ratatui`.
@@ -2818,7 +2836,6 @@ fn wrapped_visual_rows(line: &Line<'_>, width: usize) -> usize {
             }
         }
     }
-    let _ = display_width(&text);
     rows
 }
 
@@ -4721,5 +4738,126 @@ mod tests {
         arch_cur_app.handle_key(key(KeyCode::Char('a')));
         assert_eq!(arch_cur_app.sessions[0].runtime_state, SessionRuntimeState::Archived);
         assert!(arch_cur_app.sessions[0].is_current_dir);
+    }
+
+    #[test]
+    fn test_tui_data_ctrl_r_error_preservation_purge_error_and_symlinked_root_size() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1) Ctrl+R in Data view preserves list_data_entries error and sets success message only on Ok(()).
+        struct ToggleFailListProvider {
+            inner: MockProvider,
+            fail_list: Arc<AtomicBool>,
+        }
+        impl Provider for ToggleFailListProvider {
+            fn kind(&self) -> ProviderKind { self.inner.kind() }
+            fn label(&self) -> &'static str { self.inner.label() }
+            fn capabilities(&self) -> ProviderCapabilities { self.inner.capabilities() }
+            fn root_dir(&self) -> PathBuf { self.inner.root_dir() }
+            fn discover_sessions(&self, d: Option<&Path>, p: &dyn Fn(String)) -> DiscoveryResult {
+                self.inner.discover_sessions(d, p)
+            }
+            fn delete_session(&self, s: &Session, a: bool) -> ActionResult {
+                self.inner.delete_session(s, a)
+            }
+            fn toggle_archive(&self, s: &Session) -> ActionResult {
+                self.inner.toggle_archive(s)
+            }
+            fn resume_command(&self, s: &Session) -> Result<Vec<String>, String> {
+                self.inner.resume_command(s)
+            }
+            fn list_data_entries(&self, d: &Path) -> io::Result<Vec<DataEntry>> {
+                if self.fail_list.load(Ordering::SeqCst) {
+                    Err(io::Error::other("permission denied test"))
+                } else {
+                    self.inner.list_data_entries(d)
+                }
+            }
+            fn data_advice(&self, e: &[DataEntry]) -> Vec<String> {
+                self.inner.data_advice(e)
+            }
+            fn purge_project(&self, t: &str, dry: bool) -> ActionResult {
+                self.inner.purge_project(t, dry)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let real_root = tmp.path().join("real_claude");
+        fs::create_dir_all(&real_root).unwrap();
+        fs::write(real_root.join("payload.bin"), vec![0x42u8; 32 * 1024]).unwrap();
+
+        #[cfg(unix)]
+        let exposed_root = {
+            let link_root = tmp.path().join("link_claude");
+            std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+            link_root
+        };
+        #[cfg(not(unix))]
+        let exposed_root = real_root.clone();
+
+        let fail_flag = Arc::new(AtomicBool::new(false));
+        let mock = MockProvider::new(ProviderKind::Claude, claude_caps(), exposed_root.clone());
+        let missing_codex = MockProvider::new(
+            ProviderKind::Codex,
+            codex_caps(),
+            tmp.path().join("missing_codex"),
+        );
+        let mut app = TuiApp::new(
+            vec![
+                Box::new(ToggleFailListProvider {
+                    inner: mock,
+                    fail_list: Arc::clone(&fail_flag),
+                }),
+                Box::new(missing_codex),
+            ],
+            Vec::new(),
+            false,
+            None,
+            None,
+            String::new(),
+        );
+
+        // Symlinked virtual root must report target directory size (not 0B for symlink inode).
+        assert!(app.refresh_data_view().is_ok());
+        assert_eq!(app.virtual_roots.len(), 2);
+        let claude_root_entry = app
+            .virtual_roots
+            .iter()
+            .find(|r| r.source == ProviderKind::Claude)
+            .unwrap();
+        let (expected_size, expected_ok) = data_size(&real_root, &mut HashSet::new());
+        assert!(expected_ok);
+        assert!(expected_size > 0);
+        assert_eq!(claude_root_entry.size_bytes, expected_size);
+        assert_eq!(claude_root_entry.status, "根目录");
+
+        // Enter provider root and verify Ctrl+R shows success when Ok(()).
+        app.view = ActiveView::Data;
+        app.data_provider_idx = Some(0);
+        app.data_dir = Some(exposed_root);
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        app.handle_key(ctrl_r);
+        assert_eq!(app.status_message.as_deref(), Some("已刷新数据目录"));
+
+        // When list_data_entries fails, Ctrl+R must preserve the error instead of overwriting it.
+        fail_flag.store(true, Ordering::SeqCst);
+        app.handle_key(ctrl_r);
+        let err_status = app.status_message.as_deref().unwrap_or("");
+        assert!(
+            err_status.contains("读取目录失败") && err_status.contains("permission denied test"),
+            "Ctrl+R must preserve refresh_data_view error, got: {err_status}"
+        );
+        assert!(!err_status.contains("已刷新数据目录"));
+
+        // execute_purge appends refresh_data_view error when post-purge refresh fails.
+        let proj_dir = real_root.join("projects").join("-tmp-p");
+        fs::create_dir_all(&proj_dir).unwrap();
+        app.execute_purge(0, &proj_dir, "/tmp/p");
+        let purge_status = app.status_message.as_deref().unwrap_or("");
+        assert!(purge_status.contains("已清理项目"), "status={purge_status}");
+        assert!(
+            purge_status.contains("读取目录失败") && purge_status.contains("permission denied test"),
+            "execute_purge must append refresh error, got: {purge_status}"
+        );
     }
 }

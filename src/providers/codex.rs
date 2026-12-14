@@ -1,7 +1,7 @@
 use crate::fs_util::{
     canonical_directory, data_size, ensure_real_dir, for_each_bounded_line, human_size,
     is_absolute_or_tilde, is_safe_session_id, normalize_text, operation_timeout, parse_timestamp,
-    read_bounded_preview_lines, sanitize_single_line, sqlite_free_bytes,
+    read_bounded_preview_lines, sanitize_single_line, sqlite_free_bytes, strip_ansi_escapes,
 };
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, PreviewMessage, ProviderCapabilities, ProviderKind,
@@ -120,6 +120,7 @@ struct AppServerError {
     message: String,
     rpc_code: Option<i64>,
     is_connection_refused: bool,
+    is_not_found: bool,
 }
 
 impl AppServerError {
@@ -128,6 +129,7 @@ impl AppServerError {
             message: message.into(),
             rpc_code: None,
             is_connection_refused: false,
+            is_not_found: false,
         }
     }
 
@@ -136,6 +138,16 @@ impl AppServerError {
             message: message.into(),
             rpc_code: None,
             is_connection_refused: true,
+            is_not_found: false,
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            rpc_code: None,
+            is_connection_refused: false,
+            is_not_found: true,
         }
     }
 
@@ -152,6 +164,7 @@ impl AppServerError {
             message: format!("{method}: {detail}"),
             rpc_code,
             is_connection_refused: false,
+            is_not_found: false,
         }
     }
 
@@ -197,15 +210,21 @@ impl AppServerClient {
     /// and `initialized`.
     #[cfg(unix)]
     fn connect_shared(socket_path: &Path, timeout: Duration) -> Result<Self, AppServerError> {
+        if fs::symlink_metadata(socket_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(AppServerError::new(
+                "shared WebSocket connection: socket path is a symlink",
+            ));
+        }
+
         let handshake_timeout = timeout.min(SHARED_HANDSHAKE_TIMEOUT);
         let handshake_deadline = Instant::now() + handshake_timeout;
 
         let stream = UnixStream::connect(socket_path).map_err(|err| {
             let msg = format!("shared WebSocket connection: {err}");
-            if err.kind() == ErrorKind::ConnectionRefused {
-                AppServerError::connection_refused(msg)
-            } else {
-                AppServerError::new(msg)
+            match err.kind() {
+                ErrorKind::ConnectionRefused => AppServerError::connection_refused(msg),
+                ErrorKind::NotFound => AppServerError::not_found(msg),
+                _ => AppServerError::new(msg),
             }
         })?;
 
@@ -1237,13 +1256,15 @@ impl CodexProvider {
             self.timeout,
         ) {
             Ok(out) => out,
-            Err(err) => return ActionResult::err(err),
+            Err(err) => return ActionResult::err(normalize_text(&strip_ansi_escapes(&err))),
         };
 
-        let output = if !out.stderr.trim().is_empty() {
-            out.stderr.trim().to_string()
+        let stderr_clean = normalize_text(&strip_ansi_escapes(&out.stderr));
+        let stdout_clean = normalize_text(&strip_ansi_escapes(&out.stdout));
+        let output = if !stderr_clean.is_empty() {
+            stderr_clean
         } else {
-            out.stdout.trim().to_string()
+            stdout_clean
         };
 
         if out.success {
@@ -1258,24 +1279,46 @@ impl CodexProvider {
         }
     }
 
-    fn connect_shared_for_action(&self) -> Result<Option<AppServerClient>, String> {
-        let socket_path = self.shared_socket_path();
-        let socket_present = match fs::symlink_metadata(&socket_path) {
-            Ok(_) => true,
-            Err(err) if err.kind() == ErrorKind::NotFound => false,
-            Err(_) => true,
-        };
-        if !socket_present {
-            return Ok(None);
-        }
-        match AppServerClient::connect_shared(&socket_path, self.timeout) {
+    fn classify_shared_connect(
+        res: Result<AppServerClient, AppServerError>,
+    ) -> Result<Option<AppServerClient>, String> {
+        match res {
             Ok(client) => Ok(Some(client)),
-            Err(err) if err.is_connection_refused => Ok(None),
+            Err(err) if err.is_connection_refused || err.is_not_found => Ok(None),
             Err(err) => Err(format!(
                 "无法连接共享 Codex 服务（已中止 CLI 降级）：{}",
                 normalize_text(&err.to_string())
             )),
         }
+    }
+
+    fn connect_shared_for_action(&self) -> Result<Option<AppServerClient>, String> {
+        let socket_path = self.shared_socket_path();
+        if let Some(sock_dir) = socket_path.parent() {
+            match fs::symlink_metadata(sock_dir) {
+                Ok(dmeta) if dmeta.file_type().is_symlink() || !dmeta.is_dir() => {
+                    return Err(
+                        "共享 Codex socket 目录异常（符号链接或非目录），已中止连接".to_string()
+                    );
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(format!("无法检查共享 Codex socket 目录：{err}"));
+                }
+            }
+        }
+        match fs::symlink_metadata(&socket_path) {
+            Ok(lmeta) if lmeta.file_type().is_symlink() => {
+                return Err("共享 Codex socket 是符号链接，已中止连接".to_string());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(format!("无法检查共享 Codex socket：{err}"));
+            }
+        }
+        Self::classify_shared_connect(AppServerClient::connect_shared(&socket_path, self.timeout))
     }
 
     fn ensure_shared_thread_not_running(
@@ -3031,5 +3074,123 @@ for raw in sys.stdin:
             CodexProvider::with_config(local_root.path().to_path_buf(), None, Duration::from_secs(5));
         let local_disc = local_provider.discover_sessions(None, &noop_progress);
         assert!(local_disc.sessions.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_action_sanitization_symlinked_socket_and_not_found_race() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        // 1) run_codex_action strips ANSI CSI/OSC and collapses newlines/control chars.
+        let dir = TempDir::new().unwrap();
+        let mode_file = dir.path().join("mode.txt");
+        let fake_codex = dir.path().join("fake-codex.sh");
+        fs::write(
+            &fake_codex,
+            format!(
+                r#"#!/bin/sh
+mode=$(cat "{mode_file}" 2>/dev/null || echo "")
+if [ "$mode" = "ok_stdout" ]; then
+    printf "\033[32m\033[0m" >&2
+    printf "\033[32marchived\033[0m\nnext\tline\033]0;evil\007\n"
+    exit 0
+fi
+printf "\033[31merror\nline\033[0m\t\033]0;osc\007detail\n" >&2
+exit 1
+"#,
+                mode_file = mode_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_codex).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_codex, perms).unwrap();
+
+        let provider = CodexProvider::with_config(
+            dir.path().to_path_buf(),
+            Some(fake_codex.clone()),
+            Duration::from_secs(5),
+        );
+        fs::write(&mode_file, "ok_stdout").unwrap();
+        let ok_res = provider.run_codex_action(&["archive", "id-1"]);
+        assert!(ok_res.ok);
+        assert_eq!(ok_res.detail, "archived next line");
+
+        fs::write(&mode_file, "err_stderr").unwrap();
+        let err_res = provider.run_codex_action(&["delete", "--force", "id-1"]);
+        assert!(!err_res.ok);
+        assert_eq!(err_res.detail, "error line detail");
+
+        // 2) Symlinked shared socket fails closed (Err) without touching target or CLI fallback.
+        let outside = tempfile::Builder::new()
+            .prefix("cx-sym")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let real_sock = outside.path().join("real.sock");
+        let _listener = UnixListener::bind(&real_sock).unwrap();
+
+        let sock_root = tempfile::Builder::new()
+            .prefix("cx-root")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_dir = sock_root.path().join("app-server-control");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("app-server-control.sock");
+        std::os::unix::fs::symlink(&real_sock, &sock_path).unwrap();
+
+        let sym_provider = CodexProvider::with_config(
+            sock_root.path().to_path_buf(),
+            Some(fake_codex.clone()),
+            Duration::from_secs(5),
+        );
+        let sym_err = match sym_provider.connect_shared_for_action() {
+            Ok(_) => panic!("symlinked socket must fail closed"),
+            Err(err) => err,
+        };
+        assert!(sym_err.contains("符号链接"), "err={sym_err}");
+
+        let sess = Session {
+            source: ProviderKind::Codex,
+            updated: DateTime::<Utc>::from_timestamp(1733450000, 0).unwrap(),
+            state: "active".to_string(),
+            status: "idle".to_string(),
+            runtime_state: SessionRuntimeState::Idle,
+            can_resume: true,
+            has_official_delete: true,
+            has_local_delete: false,
+            is_current_dir: false,
+            session_id: "sess-sym".to_string(),
+            size_bytes: None,
+            size_error: None,
+            title: "t".to_string(),
+            cwd: "/repo".to_string(),
+            path: None,
+        };
+        assert!(!sym_provider.delete_session(&sess, false).ok);
+        assert!(!sym_provider.toggle_archive(&sess).ok);
+
+        // Symlinked `app-server-control/` directory also fails closed.
+        let sock_root2 = tempfile::Builder::new()
+            .prefix("cx-dirsym")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), sock_root2.path().join("app-server-control"))
+            .unwrap();
+        let dir_sym_provider = CodexProvider::with_config(
+            sock_root2.path().to_path_buf(),
+            Some(fake_codex),
+            Duration::from_secs(5),
+        );
+        assert!(dir_sym_provider.connect_shared_for_action().is_err());
+
+        // 3) UnixStream::connect ErrorKind::NotFound maps to is_not_found and Ok(None) (race fallback).
+        let missing_sock = outside.path().join("vanished.sock");
+        let err = match AppServerClient::connect_shared(&missing_sock, Duration::from_secs(1)) {
+            Ok(_) => panic!("missing socket should error"),
+            Err(err) => err,
+        };
+        assert!(err.is_not_found, "expected is_not_found=true, got {err:?}");
+        assert!(matches!(CodexProvider::classify_shared_connect(Err(err)), Ok(None)));
     }
 }

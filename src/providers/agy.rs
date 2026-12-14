@@ -527,7 +527,10 @@ fn parse_agy_list_row(line: &str) -> Option<AgyListRow> {
         .find(|&i| is_yyyy_mm_dd(tokens[i].1) && is_hh_mm(tokens[i + 1].1))?;
 
     let modified = parse_local_modified_dst_safe(tokens[anchor].1, tokens[anchor + 1].1);
-    let status = tokens[anchor + 2].1.to_ascii_lowercase();
+    let status = sanitize_single_line(tokens[anchor + 2].1).to_ascii_lowercase();
+    if status.is_empty() {
+        return None;
+    }
     let runtime_state = map_agy_status(&status);
     let title = tokens
         .get(anchor + 3)
@@ -646,7 +649,58 @@ fn probe_agy_conversations(bin: &Path, timeout: Duration) -> AgyListParse {
         };
     }
 
-    parse_agy_list_output(&out.stdout)
+    let parsed = parse_agy_list_output(&out.stdout);
+    if out.stdout_truncated {
+        return match parsed {
+            AgyListParse::EmptyValid => AgyListParse::IncompleteOrFailed {
+                running_ids: HashSet::new(),
+                partial_rows: HashMap::new(),
+                unparsed_lines: 0,
+                reason: "agy conversations list 输出超过上限被截断".to_string(),
+            },
+            AgyListParse::FullValid(rows) => {
+                let running_ids = rows
+                    .iter()
+                    .filter(|(_, r)| r.runtime_state == SessionRuntimeState::Running)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                AgyListParse::IncompleteOrFailed {
+                    running_ids,
+                    partial_rows: rows,
+                    unparsed_lines: 0,
+                    reason: "agy conversations list 输出超过上限被截断".to_string(),
+                }
+            }
+            AgyListParse::IncompleteOrFailed {
+                running_ids,
+                partial_rows,
+                unparsed_lines,
+                ..
+            } => AgyListParse::IncompleteOrFailed {
+                running_ids,
+                partial_rows,
+                unparsed_lines,
+                reason: "agy conversations list 输出超过上限被截断".to_string(),
+            },
+        };
+    }
+    if !out.stdout_complete {
+        return match parsed {
+            AgyListParse::IncompleteOrFailed {
+                running_ids,
+                partial_rows,
+                unparsed_lines,
+                reason,
+            } => AgyListParse::IncompleteOrFailed {
+                running_ids,
+                partial_rows,
+                unparsed_lines,
+                reason: format!("{reason}（标准输出未完整结束）"),
+            },
+            other => other,
+        };
+    }
+    parsed
 }
 
 struct ConversationsScan {
@@ -830,10 +884,24 @@ impl AgyProvider {
             return ActionResult::err(REFUSE_ORPHAN_LOCAL_DELETE);
         }
 
-        let pb_path = self
-            .root
-            .join("conversations")
-            .join(format!("{}.pb", session.session_id));
+        let convs_dir = self.root.join("conversations");
+        match fs::symlink_metadata(&convs_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return ActionResult::err(
+                        "conversations 目录异常（符号链接或非目录），拒绝按孤儿目录删除",
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return ActionResult::err(format!(
+                    "无法核实 conversations 目录状态，拒绝删除：{err}"
+                ));
+            }
+        }
+
+        let pb_path = convs_dir.join(format!("{}.pb", session.session_id));
         match fs::symlink_metadata(&pb_path) {
             Ok(_) => {
                 return ActionResult::err(format!(
@@ -2788,5 +2856,84 @@ exit 1
         let brain_del = provider3.delete_session(&orphan_sess, true);
         assert!(!brain_del.ok);
         assert!(victim.join("keep.txt").exists());
+
+        // 4) Symlinked or non-directory `conversations/` must be refused by delete_orphan_brain_dir.
+        let root4 = TempDir::new().unwrap();
+        let empty_outside_convs = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(
+            empty_outside_convs.path(),
+            root4.path().join("conversations"),
+        )
+        .unwrap();
+        let brain4_target = root4.path().join("brain").join("orphan-conv-sym");
+        fs::create_dir_all(&brain4_target).unwrap();
+        let provider4 = AgyProvider::with_config(root4.path().to_path_buf(), None);
+        let orphan4 = make_orphan_session("orphan-conv-sym", Some(brain4_target.clone()));
+        let conv_sym_del = provider4.delete_session(&orphan4, true);
+        assert!(!conv_sym_del.ok, "symlinked conversations/ must refuse orphan delete");
+        assert!(brain4_target.exists());
+
+        let root5 = TempDir::new().unwrap();
+        fs::write(root5.path().join("conversations"), b"not-a-dir").unwrap();
+        let brain5_target = root5.path().join("brain").join("orphan-conv-file");
+        fs::create_dir_all(&brain5_target).unwrap();
+        let provider5 = AgyProvider::with_config(root5.path().to_path_buf(), None);
+        let orphan5 = make_orphan_session("orphan-conv-file", Some(brain5_target.clone()));
+        let conv_file_del = provider5.delete_session(&orphan5, true);
+        assert!(!conv_file_del.ok, "non-dir conversations must refuse orphan delete");
+        assert!(brain5_target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_agy_status_sanitization_and_truncated_or_incomplete_probe_fail_closed() {
+        // 1) Status strings with ANSI/control chars are sanitized via sanitize_single_line.
+        let dirty_row = parse_agy_list_row(
+            "sess-1  10 B  2026-12-14 10:00  running\x1b[31m\x07\x08  clean title",
+        )
+        .unwrap();
+        assert_eq!(dirty_row.status, "running");
+        assert_eq!(dirty_row.runtime_state, SessionRuntimeState::Running);
+
+        let only_ctrl_row =
+            parse_agy_list_row("sess-2  10 B  2026-12-14 10:00  \x07\x08  clean title");
+        assert!(only_ctrl_row.is_none());
+
+        // 2) Truncated (>16 MiB) valid-looking output must still return IncompleteOrFailed.
+        let bin_dir = TempDir::new().unwrap();
+        let trunc_agy = write_executable_script(
+            &bin_dir,
+            "fake-agy-trunc.sh",
+            r#"#!/bin/sh
+printf "ID      SIZE  MODIFIED          STATUS   TITLE\n"
+printf "sess-run 10 B 2026-12-14 10:00  running  active\n"
+head -c 16778240 /dev/zero | tr '\0' ' '
+printf "\n"
+"#,
+        );
+        match probe_agy_conversations(&trunc_agy, Duration::from_secs(5)) {
+            AgyListParse::IncompleteOrFailed {
+                running_ids,
+                reason,
+                ..
+            } => {
+                assert!(reason.contains("截断"), "reason={reason}");
+                assert!(running_ids.contains("sess-run"));
+            }
+            other => panic!("expected IncompleteOrFailed on truncated output, got {other:?}"),
+        }
+
+        // 3) Grandchild holding stdout open with empty output fails closed (!stdout_complete).
+        let hang_empty_agy = write_executable_script(
+            &bin_dir,
+            "fake-agy-incomplete-empty.sh",
+            "#!/bin/sh\nsh -c 'sleep 3' 2>/dev/null &\nexit 0\n",
+        );
+        match probe_agy_conversations(&hang_empty_agy, Duration::from_secs(5)) {
+            AgyListParse::IncompleteOrFailed { reason, .. } => {
+                assert!(reason.contains("未完整结束"), "reason={reason}");
+            }
+            other => panic!("expected IncompleteOrFailed on incomplete empty output, got {other:?}"),
+        }
     }
 }

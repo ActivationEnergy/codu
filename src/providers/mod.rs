@@ -15,12 +15,14 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) const REPROBE_TTL: Duration = Duration::from_secs(2);
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
+const MAX_COMMAND_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Unified interface implemented by each local session provider (`codex`, `agy`, `claude`).
 pub trait Provider: Send + Sync {
@@ -106,6 +108,63 @@ pub(crate) struct CommandOutput {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_complete: bool,
+    pub stdout_truncated: bool,
+}
+
+type PipeBuffer = Arc<Mutex<(Vec<u8>, bool)>>;
+
+fn spawn_pipe_drainer(
+    pipe: Option<impl Read + Send + 'static>,
+) -> Option<(PipeBuffer, mpsc::Receiver<()>)> {
+    let mut pipe = pipe?;
+    let buf: PipeBuffer = Arc::new(Mutex::new((Vec::new(), false)));
+    let buf_clone = Arc::clone(&buf);
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        let mut chunk = [0u8; PIPE_READ_CHUNK_BYTES];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => {
+                    let _ = done_tx.send(());
+                    break;
+                }
+                Ok(n) => {
+                    if let Ok(mut guard) = buf_clone.lock()
+                        && !guard.1
+                    {
+                        let remaining = MAX_COMMAND_OUTPUT_BYTES.saturating_sub(guard.0.len());
+                        if remaining == 0 {
+                            guard.1 = true;
+                        } else if n > remaining {
+                            guard.0.extend_from_slice(&chunk[..remaining]);
+                            guard.1 = true;
+                        } else {
+                            guard.0.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    Some((buf, done_rx))
+}
+
+fn collect_pipe_output(handle: Option<(PipeBuffer, mpsc::Receiver<()>)>) -> (String, bool, bool) {
+    let Some((buf, done_rx)) = handle else {
+        return (String::new(), true, false);
+    };
+    let eof = done_rx.recv_timeout(PIPE_DRAIN_GRACE).is_ok();
+    let (text, truncated) = match buf.lock() {
+        Ok(guard) => (String::from_utf8_lossy(&guard.0).into_owned(), guard.1),
+        Err(poisoned) => {
+            let guard = poisoned.into_inner();
+            (String::from_utf8_lossy(&guard.0).into_owned(), guard.1)
+        }
+    };
+    (text, eof, truncated)
 }
 
 /// Spawn a non-interactive CLI subprocess with null stdin, disabled ANSI colors,
@@ -138,24 +197,8 @@ pub(crate) fn run_noninteractive_command_with_env(
     }
     let mut child = cmd.spawn().map_err(|err| err.to_string())?;
 
-    let stdout_rx = child.stdout.take().map(|mut pipe| {
-        let (tx, rx) = mpsc::sync_channel::<String>(1);
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-        });
-        rx
-    });
-    let stderr_rx = child.stderr.take().map(|mut pipe| {
-        let (tx, rx) = mpsc::sync_channel::<String>(1);
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-        });
-        rx
-    });
+    let stdout_handle = spawn_pipe_drainer(child.stdout.take());
+    let stderr_handle = spawn_pipe_drainer(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     let mut wait_err: Option<String> = None;
@@ -179,19 +222,8 @@ pub(crate) fn run_noninteractive_command_with_env(
         }
     };
 
-    let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
-    let stdout = stdout_rx
-        .and_then(|rx| {
-            let rem = drain_deadline.saturating_duration_since(Instant::now());
-            rx.recv_timeout(rem).ok()
-        })
-        .unwrap_or_default();
-    let stderr = stderr_rx
-        .and_then(|rx| {
-            let rem = drain_deadline.saturating_duration_since(Instant::now());
-            rx.recv_timeout(rem).ok()
-        })
-        .unwrap_or_default();
+    let (stdout, stdout_eof, stdout_truncated) = collect_pipe_output(stdout_handle);
+    let (stderr, _stderr_eof, _stderr_truncated) = collect_pipe_output(stderr_handle);
 
     if let Some(err) = wait_err {
         return Err(err);
@@ -206,6 +238,8 @@ pub(crate) fn run_noninteractive_command_with_env(
         exit_code: exit_status.code(),
         stdout,
         stderr,
+        stdout_complete: stdout_eof && !stdout_truncated,
+        stdout_truncated,
     })
 }
 
@@ -309,10 +343,26 @@ pub(crate) fn resolve_home_root_from(val: Option<&OsStr>, default_parts: &[&str]
 
 /// Resolve a provider CLI binary from `env_var` or by searching `PATH`.
 pub(crate) fn resolve_binary(env_var: &str, binary_name: &str) -> Option<PathBuf> {
-    std::env::var_os(env_var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| find_in_path(binary_name))
+    resolve_binary_from(std::env::var_os(env_var).as_deref(), binary_name)
+}
+
+pub(crate) fn resolve_binary_from(val: Option<&OsStr>, binary_name: &str) -> Option<PathBuf> {
+    if let Some(val) = val.filter(|v| !v.is_empty()) {
+        let path = Path::new(val);
+        if !path.is_absolute() && path.components().count() > 1 {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                let parent_dir = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                return Some(canonical_directory(parent_dir).join(name));
+            }
+            return Some(canonical_directory(path));
+        }
+        return Some(path.to_path_buf());
+    }
+    find_in_path(binary_name)
 }
 
 #[cfg(test)]
@@ -376,6 +426,8 @@ fi
 
         let ok_out = run_noninteractive_command(&script, &["ok"], Duration::from_secs(2)).unwrap();
         assert!(ok_out.success);
+        assert!(ok_out.stdout_complete);
+        assert!(!ok_out.stdout_truncated);
         assert_eq!(ok_out.exit_code, Some(0));
         assert_eq!(
             ok_out.stdout.trim(),
@@ -419,6 +471,60 @@ fi
             elapsed < Duration::from_millis(1500),
             "grandchild holding stdout open must not hang run_noninteractive_command (elapsed={elapsed:?})"
         );
+        assert!(
+            out.stdout.contains("parent-done"),
+            "stdout written before grandchild held pipe open must be preserved: {:?}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout_complete,
+            "pipe held open by grandchild must mark stdout_complete = false"
+        );
+        assert!(!out.stdout_truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_noninteractive_command_caps_output_and_drains_stderr_independently() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+
+        // 1) Output > MAX_COMMAND_OUTPUT_BYTES (16 MiB) sets stdout_truncated = true,
+        //    stdout_complete = false, and still drains the pipe cleanly to EOF.
+        let big_script = dir.path().join("big.sh");
+        fs::write(
+            &big_script,
+            "#!/bin/sh\nhead -c 16778240 /dev/zero | tr '\\0' 'a'\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&big_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&big_script, perms).unwrap();
+
+        let big_out = run_noninteractive_command(&big_script, &[], Duration::from_secs(5)).unwrap();
+        assert!(big_out.success);
+        assert!(big_out.stdout_truncated);
+        assert!(!big_out.stdout_complete);
+        assert_eq!(big_out.stdout.len(), MAX_COMMAND_OUTPUT_BYTES);
+
+        // 2) Grandchild holding stdout open does not starve stderr from draining independently.
+        let split_script = dir.path().join("split.sh");
+        fs::write(
+            &split_script,
+            "#!/bin/sh\n(sleep 5 >/dev/null 2>&1; true) &\nsh -c 'sleep 5' 2>/dev/null &\nprintf \"out-msg\\n\"\nprintf \"err-msg\\n\" >&2\nexit 0\n",
+        )
+        .unwrap();
+        let mut perms2 = fs::metadata(&split_script).unwrap().permissions();
+        perms2.set_mode(0o755);
+        fs::set_permissions(&split_script, perms2).unwrap();
+
+        let split_out =
+            run_noninteractive_command(&split_script, &[], Duration::from_secs(5)).unwrap();
+        assert!(split_out.success);
+        assert!(split_out.stdout.contains("out-msg"));
+        assert!(split_out.stderr.contains("err-msg"));
+        assert!(!split_out.stdout_complete);
     }
 
     #[test]
@@ -467,5 +573,25 @@ fi
         assert!(resolved.is_absolute());
         assert!(!resolved.components().any(|c| matches!(c, std::path::Component::CurDir)));
         assert!(resolved.ends_with("agy"));
+    }
+
+    #[test]
+    fn test_resolve_binary_absolutizes_relative_paths_with_separators() {
+        let rel_dot = resolve_binary_from(Some(OsStr::new("./bin/fake-codex")), "codex").unwrap();
+        assert!(rel_dot.is_absolute(), "expected absolute path, got {rel_dot:?}");
+        assert!(rel_dot.ends_with("bin/fake-codex"));
+        assert!(!rel_dot.components().any(|c| matches!(c, std::path::Component::CurDir)));
+
+        let rel_dir = resolve_binary_from(Some(OsStr::new("tools/fake-agy")), "agy").unwrap();
+        assert!(rel_dir.is_absolute(), "expected absolute path, got {rel_dir:?}");
+        assert!(rel_dir.ends_with("tools/fake-agy"));
+
+        // Bare command name without separator stays unexpanded so Command::new searches PATH.
+        let bare = resolve_binary_from(Some(OsStr::new("my-codex")), "codex").unwrap();
+        assert_eq!(bare, PathBuf::from("my-codex"));
+
+        // Absolute path stays absolute.
+        let abs = resolve_binary_from(Some(OsStr::new("/usr/local/bin/claude")), "claude").unwrap();
+        assert_eq!(abs, PathBuf::from("/usr/local/bin/claude"));
     }
 }

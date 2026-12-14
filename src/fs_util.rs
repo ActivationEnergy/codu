@@ -68,6 +68,40 @@ pub fn data_size(path: &Path, seen: &mut HashSet<(u64, u64)>) -> (u64, bool) {
     (total, complete)
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+mod nofollow_flags {
+    pub const O_NOFOLLOW: i32 = 0x0100;
+    pub const O_NONBLOCK: i32 = 0x0004;
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+mod nofollow_flags {
+    pub const O_NOFOLLOW: i32 = 0o0100000;
+    pub const O_NONBLOCK: i32 = 0o0004000;
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "mips",
+        target_arch = "powerpc",
+        target_arch = "sparc"
+    ))
+))]
+mod nofollow_flags {
+    pub const O_NOFOLLOW: i32 = 0o0400000;
+    pub const O_NONBLOCK: i32 = 0o0004000;
+}
+
 /// Open a regular non-symlink file without following symlinks or blocking on special files.
 pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     let lmeta = fs::symlink_metadata(path)?;
@@ -78,17 +112,37 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
         ));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            not(any(target_arch = "mips", target_arch = "powerpc", target_arch = "sparc"))
+        )
+    ))]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
-        const O_NONBLOCK: i32 = 0x0004;
-        const O_NOFOLLOW: i32 = 0x0100;
         fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .custom_flags(nofollow_flags::O_NOFOLLOW | nofollow_flags::O_NONBLOCK)
             .open(path)?
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            not(any(target_arch = "mips", target_arch = "powerpc", target_arch = "sparc"))
+        )
+    )))]
     let file = File::open(path)?;
 
     let fmeta = file.metadata()?;
@@ -113,17 +167,22 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
 
 /// Verify that `path` itself is an existing non-symlink directory and return its canonical path.
 pub fn ensure_real_dir(path: &Path) -> io::Result<PathBuf> {
-    let check_path = if path.parent().is_none() {
-        path.to_path_buf()
-    } else {
-        let raw = path.to_string_lossy();
-        let trimmed = raw.trim_end_matches(['/', '\\']);
-        if trimmed.is_empty() || trimmed.len() == raw.len() {
-            path.to_path_buf()
-        } else {
-            PathBuf::from(trimmed)
-        }
-    };
+    if path
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target path must not contain '.' or '..' components",
+        ));
+    }
+    let check_path: PathBuf = path.components().collect();
+    if check_path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target path must not be empty",
+        ));
+    }
     let lmeta = fs::symlink_metadata(&check_path)?;
     if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
         return Err(io::Error::new(
@@ -1249,6 +1308,37 @@ mod tests {
             assert!(ensure_real_dir(&link_dir).is_err());
             let link_dir_slash = PathBuf::from(format!("{}/", link_dir.display()));
             assert!(ensure_real_dir(&link_dir_slash).is_err());
+            let link_dir_dot = link_dir.join(".");
+            assert!(
+                ensure_real_dir(&link_dir_dot).is_err(),
+                "ensure_real_dir must reject symlink_dir/."
+            );
+            let link_dir_dot_slash = PathBuf::from(format!("{}/./", link_dir.display()));
+            assert!(
+                ensure_real_dir(&link_dir_dot_slash).is_err(),
+                "ensure_real_dir must reject symlink_dir/./"
+            );
+            assert!(ensure_real_dir(Path::new(".")).is_err());
+            assert!(ensure_real_dir(&dir.path().join("..")).is_err());
+            assert!(ensure_real_dir(&dir.path().join("real_sub").join("..").join("real_sub")).is_err());
+
+            // Non-UTF-8 directory path with trailing slash works cleanly (no lossy conversion),
+            // while non-UTF-8 symlink/. is still rejected.
+            {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt;
+                let raw_name = OsStr::from_bytes(b"dir-\xff-utf8");
+                let non_utf8_dir = dir.path().join(raw_name);
+                if fs::create_dir_all(&non_utf8_dir).is_ok() {
+                    let mut with_slash = non_utf8_dir.as_os_str().to_os_string();
+                    with_slash.push("/");
+                    assert!(ensure_real_dir(Path::new(&with_slash)).is_ok());
+
+                    let non_utf8_link = dir.path().join(OsStr::from_bytes(b"link-\xff-utf8"));
+                    std::os::unix::fs::symlink(&non_utf8_dir, &non_utf8_link).unwrap();
+                    assert!(ensure_real_dir(&non_utf8_link.join(".")).is_err());
+                }
+            }
 
             let fifo_path = dir.path().join("pipe.jsonl");
             let status = std::process::Command::new("mkfifo")
