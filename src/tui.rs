@@ -1,10 +1,12 @@
 use crate::fs_util::{
-    canonical_directory, data_size, fit_text, fit_text_end, human_size, session_column_widths,
-    session_size_summary, shorten_home,
+    canonical_directory, compact_session_size_summary, data_size, display_width, fit_text,
+    fit_text_end, human_size, is_safe_session_id, session_size_summary, session_table_layout,
+    shorten_home,
 };
 use crate::models::{
-    DataEntry, DataSortKey, ProviderKind, QuickFilter, Session, SortKey, filter_and_sort_data,
-    filter_and_sort_sessions,
+    DataEntry, DataSortKey, DeleteMode, PreviewMessage, ProviderKind, QuickFilter, Session,
+    SessionRuntimeState, SortKey, annotate_current_dir, evaluate_delete_policy,
+    filter_and_sort_data, filter_and_sort_sessions,
 };
 use crate::providers::Provider;
 use chrono::{DateTime, Local, Utc};
@@ -19,6 +21,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -26,8 +29,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const SESSION_SORT_ORDER: [SortKey; 6] = [
+const DETAIL_PREVIEW_MESSAGES: usize = 6;
+
+const SESSION_SORT_ORDER: [SortKey; 8] = [
+    SortKey::Smart,
     SortKey::Status,
+    SortKey::Delete,
     SortKey::Size,
     SortKey::Updated,
     SortKey::Title,
@@ -49,6 +56,13 @@ pub enum ActiveView {
     Data,
 }
 
+/// Scope for manual or post-resume session discovery refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshTarget {
+    All,
+    Single(ProviderKind),
+}
+
 /// Virtual top-level row representing an enabled provider's data root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualRootEntry {
@@ -65,6 +79,8 @@ pub struct VirtualRootEntry {
 /// Prepared interactive resume command and optional working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeRequest {
+    pub source: ProviderKind,
+    pub session_id: String,
     pub command: Vec<String>,
     pub cwd: Option<PathBuf>,
 }
@@ -72,7 +88,10 @@ pub struct ResumeRequest {
 /// Active modal overlay rendered above the main table.
 #[derive(Debug, Clone)]
 pub enum Overlay {
-    SessionDetail(Session),
+    SessionDetail {
+        session: Session,
+        preview: Vec<PreviewMessage>,
+    },
     DataDetail(DataEntry),
     Help,
     DataAdvice {
@@ -81,13 +100,19 @@ pub enum Overlay {
     },
     ConfirmDeleteOfficial {
         targets: Vec<Session>,
-        skipped_unsupported: usize,
+        skipped_running: usize,
+        skipped_needs_local: usize,
+        skipped_unavailable: usize,
         size_summary: String,
     },
-    ConfirmDeleteLocal {
+    ConfirmDeleteStrict {
         official_targets: Vec<Session>,
         local_targets: Vec<Session>,
-        skipped_unsupported: usize,
+        unknown_count: usize,
+        hidden_count: usize,
+        skipped_running: usize,
+        skipped_needs_local: usize,
+        skipped_unavailable: usize,
         size_summary: String,
     },
     ConfirmPurge {
@@ -102,12 +127,15 @@ pub struct TuiApp {
     pub providers: Vec<Box<dyn Provider>>,
     pub sessions: Vec<Session>,
     pub allow_local_delete: bool,
+    pub directory_filter: Option<PathBuf>,
+    pub launch_cwd: Option<PathBuf>,
     pub marked: HashSet<(ProviderKind, String)>,
 
     pub view: ActiveView,
     pub overlay: Option<Overlay>,
 
     pub source_filter: Option<ProviderKind>,
+    pub quick_filter: QuickFilter,
     pub session_query: String,
     pub session_sort: SortKey,
     pub session_desc: bool,
@@ -132,15 +160,24 @@ pub struct TuiApp {
     pub status_message: Option<String>,
     pub should_quit: bool,
     pub pending_resume: Option<ResumeRequest>,
+    pub pending_refresh: Option<RefreshTarget>,
+    last_resumed_key: Option<(ProviderKind, String)>,
 }
 
 impl TuiApp {
     /// Construct a new TUI state machine.
     pub fn new(
         providers: Vec<Box<dyn Provider>>,
-        sessions: Vec<Session>,
+        mut sessions: Vec<Session>,
         allow_local_delete: bool,
+        directory_filter: Option<PathBuf>,
+        launch_cwd: Option<PathBuf>,
+        initial_query: String,
     ) -> Self {
+        if let Some(ref cwd) = launch_cwd {
+            annotate_current_dir(&mut sessions, Some(cwd));
+        }
+
         let (data_provider_idx, data_dir) = if providers.len() == 1 {
             (Some(0), Some(providers[0].root_dir()))
         } else {
@@ -151,12 +188,15 @@ impl TuiApp {
             providers,
             sessions,
             allow_local_delete,
+            directory_filter,
+            launch_cwd,
             marked: HashSet::new(),
             view: ActiveView::Sessions,
             overlay: None,
             source_filter: None,
-            session_query: String::new(),
-            session_sort: SortKey::Updated,
+            quick_filter: QuickFilter::All,
+            session_query: initial_query,
+            session_sort: SortKey::Smart,
             session_desc: true,
             session_selected: 0,
             session_offset: 0,
@@ -176,6 +216,8 @@ impl TuiApp {
             status_message: None,
             should_quit: false,
             pending_resume: None,
+            pending_refresh: None,
+            last_resumed_key: None,
         }
     }
 
@@ -186,12 +228,12 @@ impl TuiApp {
             .map(|p| p.as_ref())
     }
 
-    /// Return currently visible sessions after source filter, search query, and sorting.
+    /// Return currently visible sessions after source filter, quick filter, search query, and sorting.
     pub fn visible_sessions(&self) -> Vec<Session> {
         filter_and_sort_sessions(
             &self.sessions,
             self.source_filter,
-            QuickFilter::All,
+            self.quick_filter,
             &self.session_query,
             self.session_sort,
             self.session_desc,
@@ -238,8 +280,19 @@ impl TuiApp {
 
     /// Build the resume command and optional working directory for a session.
     ///
-    /// Sets `cwd` to `Some(session.cwd)` only when `session.cwd` is an existing directory on disk.
+    /// Checks `is_safe_session_id` and `session.can_resume` before asking the provider
+    /// for the command, and sets `cwd` only when `session.cwd` is an existing directory.
     pub fn build_resume_request(&self, session: &Session) -> Result<ResumeRequest, String> {
+        if !is_safe_session_id(&session.session_id) {
+            return Err("会话 ID 包含非法字符，拒绝恢复".to_string());
+        }
+        if !session.can_resume {
+            return Err(if session.runtime_state == SessionRuntimeState::Orphan {
+                "AGY 孤儿会话缺少主记录，无法恢复".to_string()
+            } else {
+                "当前会话不支持恢复（可能缺少主记录或数据根目录不一致）".to_string()
+            });
+        }
         let provider = self
             .provider_for(session.source)
             .ok_or_else(|| format!("未找到 {} provider", session.source.label()))?;
@@ -252,7 +305,105 @@ impl TuiApp {
         } else {
             None
         };
-        Ok(ResumeRequest { command, cwd })
+        Ok(ResumeRequest {
+            source: session.source,
+            session_id: session.session_id.clone(),
+            command,
+            cwd,
+        })
+    }
+
+    /// Re-run session discovery for one provider or all providers, preserving
+    /// `directory_filter`, re-annotating `is_current_dir`, pruning stale marks,
+    /// invalidating data advice cache, and re-anchoring cursor selection.
+    pub fn execute_refresh(&mut self, target: RefreshTarget) {
+        let visible_before = self.visible_sessions();
+        let anchor_key = self
+            .last_resumed_key
+            .take()
+            .or_else(|| visible_before.get(self.session_selected).map(Session::key));
+        let dir_filter = self.directory_filter.as_deref();
+        let mut fallback_notes: Vec<String> = Vec::new();
+
+        match target {
+            RefreshTarget::All => {
+                let results = std::thread::scope(|scope| {
+                    let handles: Vec<_> = self
+                        .providers
+                        .iter()
+                        .map(|provider| {
+                            scope.spawn(move || {
+                                let label = provider.label();
+                                let res = provider.discover_sessions(dir_filter, &|_| {});
+                                (label, res)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect::<Vec<_>>()
+                });
+
+                let mut refreshed = Vec::new();
+                for (label, res) in results {
+                    if let Some(note) = res.fallback_note {
+                        fallback_notes.push(format!("{label}: {note}"));
+                    }
+                    refreshed.extend(res.sessions);
+                }
+                annotate_current_dir(&mut refreshed, self.launch_cwd.as_deref());
+                refreshed.sort_by_key(|s| Reverse(s.updated));
+                self.sessions = refreshed;
+            }
+            RefreshTarget::Single(kind) => {
+                let Some(provider) = self.provider_for(kind) else {
+                    self.status_message = Some(format!("未找到 {} provider", kind.label()));
+                    return;
+                };
+                let res = provider.discover_sessions(dir_filter, &|_| {});
+                if let Some(note) = res.fallback_note {
+                    fallback_notes.push(format!("{}: {note}", provider.label()));
+                }
+                let mut refreshed = res.sessions;
+                annotate_current_dir(&mut refreshed, self.launch_cwd.as_deref());
+                self.sessions.retain(|s| s.source != kind);
+                self.sessions.extend(refreshed);
+                self.sessions.sort_by_key(|s| Reverse(s.updated));
+            }
+        }
+
+        let valid_keys: HashSet<(ProviderKind, String)> =
+            self.sessions.iter().map(Session::key).collect();
+        self.marked.retain(|k| valid_keys.contains(k));
+        self.data_advice_cache.clear();
+
+        let visible_after = self.visible_sessions();
+        if visible_after.is_empty() {
+            self.session_selected = 0;
+            self.session_offset = 0;
+        } else if let Some(key) = anchor_key
+            && let Some(pos) = visible_after.iter().position(|s| s.key() == key)
+        {
+            self.session_selected = pos;
+            if self.session_selected < self.session_offset {
+                self.session_offset = self.session_selected;
+            }
+        } else {
+            self.clamp_session_selection(visible_after.len());
+        }
+
+        let base = match target {
+            RefreshTarget::All => format!("已刷新全部会话（共 {} 条）", self.sessions.len()),
+            RefreshTarget::Single(kind) => {
+                format!("已刷新 {} 会话（当前共 {} 条）", kind.label(), self.sessions.len())
+            }
+        };
+        self.status_message = Some(if fallback_notes.is_empty() {
+            base
+        } else {
+            format!("{base}；注意：{}", fallback_notes.join("；"))
+        });
     }
 
     /// Refresh the current Data view entries (virtual provider roots or current directory).
@@ -340,7 +491,8 @@ impl TuiApp {
             return;
         }
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
+        let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if has_ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
             self.should_quit = true;
             return;
         }
@@ -357,6 +509,20 @@ impl TuiApp {
 
         self.status_message = None;
 
+        if has_ctrl && matches!(key.code, KeyCode::Char('r' | 'R')) {
+            match self.view {
+                ActiveView::Sessions => {
+                    self.pending_refresh = Some(RefreshTarget::All);
+                }
+                ActiveView::Data => {
+                    self.data_advice_cache.clear();
+                    self.refresh_data_view();
+                    self.status_message = Some("已刷新数据目录".to_string());
+                }
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Tab => {
                 self.view = match self.view {
@@ -367,13 +533,13 @@ impl TuiApp {
                     ActiveView::Data => ActiveView::Sessions,
                 };
             }
-            KeyCode::Char('q') => {
+            KeyCode::Char('q') if !has_ctrl => {
                 self.should_quit = true;
             }
-            KeyCode::Char('?') => {
+            KeyCode::Char('?') if !has_ctrl => {
                 self.overlay = Some(Overlay::Help);
             }
-            KeyCode::Char('/') => {
+            KeyCode::Char('/') if !has_ctrl => {
                 self.search_active = true;
                 self.search_input = match self.view {
                     ActiveView::Sessions => self.session_query.clone(),
@@ -384,6 +550,11 @@ impl TuiApp {
                 ActiveView::Sessions => {
                     if !self.session_query.is_empty() {
                         self.session_query.clear();
+                        self.session_selected = 0;
+                        self.session_offset = 0;
+                    } else {
+                        self.quick_filter = QuickFilter::All;
+                        self.source_filter = None;
                         self.session_selected = 0;
                         self.session_offset = 0;
                     }
@@ -404,6 +575,7 @@ impl TuiApp {
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) {
+        let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Enter => {
                 self.apply_search_text(self.search_input.clone());
@@ -418,7 +590,7 @@ impl TuiApp {
                 self.search_input.pop();
                 self.apply_search_text(self.search_input.clone());
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !has_ctrl => {
                 self.search_input.push(c);
                 self.apply_search_text(self.search_input.clone());
             }
@@ -442,6 +614,9 @@ impl TuiApp {
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(_)) {
+            return;
+        }
         let Some(overlay) = self.overlay.clone() else {
             return;
         };
@@ -449,39 +624,60 @@ impl TuiApp {
         match overlay {
             Overlay::ConfirmDeleteOfficial {
                 targets,
-                skipped_unsupported,
+                skipped_running,
+                skipped_needs_local,
+                skipped_unavailable,
                 ..
             } => match key.code {
                 KeyCode::Char('y' | 'Y') => {
                     self.overlay = None;
-                    self.execute_deletes(&targets, skipped_unsupported);
+                    self.execute_deletes(
+                        &targets,
+                        skipped_running,
+                        skipped_needs_local,
+                        skipped_unavailable,
+                    );
                 }
                 KeyCode::Char('a' | 'A') => {
                     self.delete_confirm_all = true;
                     self.overlay = None;
-                    self.execute_deletes(&targets, skipped_unsupported);
+                    self.execute_deletes(
+                        &targets,
+                        skipped_running,
+                        skipped_needs_local,
+                        skipped_unavailable,
+                    );
                 }
                 _ => {
                     self.overlay = None;
                     self.status_message = Some("已取消删除".to_string());
                 }
             },
-            Overlay::ConfirmDeleteLocal {
+            Overlay::ConfirmDeleteStrict {
                 official_targets,
                 local_targets,
-                skipped_unsupported,
+                skipped_running,
+                skipped_needs_local,
+                skipped_unavailable,
                 ..
             } => match key.code {
                 KeyCode::Char('y' | 'Y') => {
                     self.overlay = None;
                     let mut all = official_targets;
                     all.extend(local_targets);
-                    self.execute_deletes(&all, skipped_unsupported);
+                    self.execute_deletes(
+                        &all,
+                        skipped_running,
+                        skipped_needs_local,
+                        skipped_unavailable,
+                    );
                 }
                 KeyCode::Char('a' | 'A') => {
-                    // Local deletion intentionally ignores A (yes-to-all) until explicit y/Y or cancel.
-                    self.status_message =
-                        Some("本地删除不支持 A（全部是），请按 y 确认或 n/Esc 取消".to_string());
+                    // High-risk deletions (local, unknown runtime state, or hidden marked targets)
+                    // strictly ignore A (yes-to-all) until explicit y/Y or cancel.
+                    self.status_message = Some(
+                        "高风险删除不支持 A（全部是），请按 y 确认或 n/Esc 取消".to_string(),
+                    );
                 }
                 KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
                     self.overlay = None;
@@ -508,10 +704,27 @@ impl TuiApp {
                 }
                 _ => {}
             },
-            Overlay::SessionDetail(_)
-            | Overlay::DataDetail(_)
-            | Overlay::Help
-            | Overlay::DataAdvice { .. } => {
+            Overlay::SessionDetail { session, .. } => match key.code {
+                KeyCode::Char('r') => {
+                    self.overlay = None;
+                    match self.build_resume_request(&session) {
+                        Ok(req) => self.pending_resume = Some(req),
+                        Err(err) => self.status_message = Some(format!("无法恢复会话：{err}")),
+                    }
+                }
+                KeyCode::Char('d') => {
+                    self.overlay = None;
+                    self.trigger_delete_targets(vec![session], None);
+                }
+                KeyCode::Esc
+                | KeyCode::Enter
+                | KeyCode::Left
+                | KeyCode::Char('q' | 'h' | 'H' | '?') => {
+                    self.overlay = None;
+                }
+                _ => {}
+            },
+            Overlay::DataDetail(_) | Overlay::Help | Overlay::DataAdvice { .. } => {
                 if matches!(
                     key.code,
                     KeyCode::Esc
@@ -526,6 +739,9 @@ impl TuiApp {
     }
 
     fn handle_sessions_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(_)) {
+            return;
+        }
         let visible = self.visible_sessions();
         let count = visible.len();
 
@@ -557,12 +773,19 @@ impl TuiApp {
             KeyCode::Char('s') => {
                 self.cycle_source_filter();
             }
+            KeyCode::Char('f') => {
+                self.quick_filter = self.quick_filter.next();
+                self.session_selected = 0;
+                self.session_offset = 0;
+            }
+            KeyCode::Char('0') => self.session_sort = SortKey::Smart,
             KeyCode::Char('1') => self.session_sort = SortKey::Status,
-            KeyCode::Char('2') => self.session_sort = SortKey::Size,
-            KeyCode::Char('3') => self.session_sort = SortKey::Updated,
-            KeyCode::Char('4') => self.session_sort = SortKey::Title,
-            KeyCode::Char('5') => self.session_sort = SortKey::Cwd,
-            KeyCode::Char('6') => self.session_sort = SortKey::Source,
+            KeyCode::Char('2') => self.session_sort = SortKey::Delete,
+            KeyCode::Char('3') => self.session_sort = SortKey::Size,
+            KeyCode::Char('4') => self.session_sort = SortKey::Updated,
+            KeyCode::Char('5') => self.session_sort = SortKey::Title,
+            KeyCode::Char('6') => self.session_sort = SortKey::Cwd,
+            KeyCode::Char('7') => self.session_sort = SortKey::Source,
             KeyCode::Char('<' | ',') => {
                 let idx = SESSION_SORT_ORDER
                     .iter()
@@ -592,7 +815,14 @@ impl TuiApp {
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'L') => {
                 if let Some(session) = visible.get(self.session_selected) {
-                    self.overlay = Some(Overlay::SessionDetail(session.clone()));
+                    let preview = self
+                        .provider_for(session.source)
+                        .map(|p| p.session_preview(session, DETAIL_PREVIEW_MESSAGES))
+                        .unwrap_or_default();
+                    self.overlay = Some(Overlay::SessionDetail {
+                        session: session.clone(),
+                        preview,
+                    });
                 }
             }
             KeyCode::Char('a') => {
@@ -653,21 +883,45 @@ impl TuiApp {
             return;
         }
 
+        let hidden_count = if self.marked.is_empty() {
+            0
+        } else {
+            let visible_keys: HashSet<(ProviderKind, String)> =
+                visible.iter().map(Session::key).collect();
+            targets
+                .iter()
+                .filter(|s| !visible_keys.contains(&s.key()))
+                .count()
+        };
+
         let mut supported = Vec::new();
-        let mut skipped = 0usize;
+        let mut skipped_unsupported = 0usize;
+        let mut skipped_running = 0usize;
         for session in targets {
             let can_archive = self
                 .provider_for(session.source)
                 .is_some_and(|p| p.capabilities().can_archive);
-            if can_archive {
-                supported.push(session);
+            if !can_archive {
+                skipped_unsupported += 1;
+            } else if session.runtime_state == SessionRuntimeState::Running {
+                skipped_running += 1;
             } else {
-                skipped += 1;
+                supported.push(session);
             }
         }
 
         if supported.is_empty() {
-            self.status_message = Some(format!("选中的 {skipped} 个会话不支持归档/恢复"));
+            let mut reasons = Vec::new();
+            if skipped_running > 0 {
+                reasons.push(format!("正在运行禁止归档 {skipped_running} 个"));
+            }
+            if skipped_unsupported > 0 {
+                reasons.push(format!("不支持归档/恢复 {skipped_unsupported} 个"));
+            }
+            if hidden_count > 0 {
+                reasons.push(format!("含隐藏已标记 {hidden_count} 个"));
+            }
+            self.status_message = Some(format!("未执行归档/恢复：{}", reasons.join("，")));
             return;
         }
 
@@ -685,16 +939,26 @@ impl TuiApp {
                     let key = session.key();
                     self.marked.remove(&key);
                     if let Some(item) = self.sessions.iter_mut().find(|s| s.key() == key) {
-                        item.state = if item.state == "archived" {
-                            "active".to_string()
+                        if let Some(updated) = r.updated_session {
+                            *item = updated;
                         } else {
-                            "archived".to_string()
-                        };
-                        if item.source == ProviderKind::Codex {
-                            item.path = None;
-                            item.size_bytes = None;
-                            item.size_error =
-                                Some("归档状态已变更，文件路径待刷新".to_string());
+                            let unarchiving = item.state == "archived"
+                                || item.runtime_state == SessionRuntimeState::Archived;
+                            if unarchiving {
+                                item.state = "active".to_string();
+                                item.status = "unknown".to_string();
+                                item.runtime_state = SessionRuntimeState::Unknown;
+                            } else {
+                                item.state = "archived".to_string();
+                                item.status = "archived".to_string();
+                                item.runtime_state = SessionRuntimeState::Archived;
+                            }
+                            if item.source == ProviderKind::Codex {
+                                item.path = None;
+                                item.size_bytes = None;
+                                item.size_error =
+                                    Some("归档状态已变更，文件路径待刷新".to_string());
+                            }
                         }
                     }
                 }
@@ -710,13 +974,21 @@ impl TuiApp {
 
         if ok_count > 0 {
             self.data_advice_cache.clear();
+            let visible_count = self.visible_sessions().len();
+            self.clamp_session_selection(visible_count);
         }
         let mut parts = vec![format!("已归档/恢复 {ok_count} 个会话")];
         if fail_count > 0 {
             parts.push(format!("失败 {fail_count} 个（{last_err}）"));
         }
-        if skipped > 0 {
-            parts.push(format!("已跳过不支持归档的 {skipped} 个会话"));
+        if skipped_running > 0 {
+            parts.push(format!("已跳过运行中禁归档 {skipped_running} 个会话"));
+        }
+        if skipped_unsupported > 0 {
+            parts.push(format!("已跳过不支持归档的 {skipped_unsupported} 个会话"));
+        }
+        if hidden_count > 0 {
+            parts.push(format!("本次包含 {hidden_count} 个隐藏已标记会话"));
         }
         self.status_message = Some(parts.join("；"));
     }
@@ -726,77 +998,182 @@ impl TuiApp {
         if targets.is_empty() {
             return;
         }
+        let visible_keys: HashSet<(ProviderKind, String)> =
+            visible.iter().map(Session::key).collect();
+        self.trigger_delete_targets(targets, Some(&visible_keys));
+    }
+
+    fn trigger_delete_targets(
+        &mut self,
+        targets: Vec<Session>,
+        visible_keys: Option<&HashSet<(ProviderKind, String)>>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
 
         let mut official = Vec::new();
         let mut local = Vec::new();
-        let mut unsupported = 0usize;
+        let mut skipped_running = 0usize;
+        let mut skipped_needs_local = 0usize;
+        let mut skipped_unavailable = 0usize;
+        let mut single_skip_reason: Option<String> = None;
+        let target_total = targets.len();
 
         for session in targets {
-            if let Some(provider) = self.provider_for(session.source) {
-                let caps = provider.capabilities();
-                if caps.can_delete_official {
-                    official.push(session);
-                } else if caps.can_delete_local && self.allow_local_delete {
-                    local.push(session);
-                } else {
-                    unsupported += 1;
+            let assessment = evaluate_delete_policy(&session, self.allow_local_delete);
+            match assessment.mode {
+                DeleteMode::Official => official.push(session),
+                DeleteMode::Local => local.push(session),
+                DeleteMode::BlockedRunning => {
+                    skipped_running += 1;
+                    if target_total == 1 {
+                        single_skip_reason = Some(assessment.reason);
+                    }
                 }
-            } else {
-                unsupported += 1;
+                DeleteMode::NeedsLocalFlag => {
+                    skipped_needs_local += 1;
+                    if target_total == 1 {
+                        single_skip_reason = Some(assessment.reason);
+                    }
+                }
+                DeleteMode::Unavailable => {
+                    skipped_unavailable += 1;
+                    if target_total == 1 {
+                        single_skip_reason = Some(assessment.reason);
+                    }
+                }
             }
         }
 
         if official.is_empty() && local.is_empty() {
-            self.status_message = Some(format!(
-                "选中的 {unsupported} 个会话不支持删除（无官方删除接口；如需本地删除请加 --allow-local-delete）"
-            ));
+            if let Some(reason) = single_skip_reason {
+                self.status_message = Some(format!("无法删除：{reason}"));
+            } else {
+                let mut parts = Vec::new();
+                if skipped_running > 0 {
+                    parts.push(format!("运行中禁删 {skipped_running} 个"));
+                }
+                if skipped_needs_local > 0 {
+                    parts.push(format!("需 --allow-local-delete 授权 {skipped_needs_local} 个"));
+                }
+                if skipped_unavailable > 0 {
+                    parts.push(format!("不可删 {skipped_unavailable} 个"));
+                }
+                self.status_message = Some(format!("选中的会话均不可删除（{}）", parts.join("，")));
+            }
             return;
         }
 
-        if local.is_empty() {
+        let has_local = !local.is_empty();
+        let unknown_count = official
+            .iter()
+            .chain(local.iter())
+            .filter(|s| s.runtime_state == SessionRuntimeState::Unknown)
+            .count();
+        let hidden_count = match visible_keys {
+            Some(keys) => official
+                .iter()
+                .chain(local.iter())
+                .filter(|s| !keys.contains(&s.key()))
+                .count(),
+            None => 0,
+        };
+
+        if !has_local && unknown_count == 0 && hidden_count == 0 {
             if self.delete_confirm_all {
-                self.execute_deletes(&official, unsupported);
+                self.execute_deletes(
+                    &official,
+                    skipped_running,
+                    skipped_needs_local,
+                    skipped_unavailable,
+                );
             } else {
                 let size_summary = session_size_summary(&official);
                 self.overlay = Some(Overlay::ConfirmDeleteOfficial {
                     targets: official,
-                    skipped_unsupported: unsupported,
+                    skipped_running,
+                    skipped_needs_local,
+                    skipped_unavailable,
                     size_summary,
                 });
             }
         } else {
-            // Any local-delete target MUST ignore prior delete_confirm_all and require explicit y/Y.
+            // Any high-risk condition (local delete, unknown runtime state, or hidden marks)
+            // MUST ignore prior delete_confirm_all and require explicit y/Y.
             let mut combined = official.clone();
             combined.extend(local.iter().cloned());
             let size_summary = session_size_summary(&combined);
-            self.overlay = Some(Overlay::ConfirmDeleteLocal {
+            self.overlay = Some(Overlay::ConfirmDeleteStrict {
                 official_targets: official,
                 local_targets: local,
-                skipped_unsupported: unsupported,
+                unknown_count,
+                hidden_count,
+                skipped_running,
+                skipped_needs_local,
+                skipped_unavailable,
                 size_summary,
             });
         }
     }
 
-    fn execute_deletes(&mut self, targets: &[Session], skipped_unsupported: usize) {
+    fn execute_deletes(
+        &mut self,
+        targets: &[Session],
+        skipped_running: usize,
+        skipped_needs_local: usize,
+        skipped_unavailable: usize,
+    ) {
+        let mut groups: Vec<(ProviderKind, Vec<Session>)> = Vec::new();
+        for session in targets {
+            if let Some((_, group)) = groups.iter_mut().find(|(k, _)| *k == session.source) {
+                group.push(session.clone());
+            } else {
+                groups.push((session.source, vec![session.clone()]));
+            }
+        }
+
         let mut deleted_keys: HashSet<(ProviderKind, String)> = HashSet::new();
+        let mut transitioned_to_orphan = 0usize;
+        let mut updated_other = 0usize;
         let mut fail_count = 0usize;
         let mut last_err = String::new();
 
-        for session in targets {
-            let res = self
-                .provider_for(session.source)
-                .map(|p| p.delete_session(session, self.allow_local_delete));
-            match res {
-                Some(r) if r.ok => {
-                    deleted_keys.insert(session.key());
-                }
-                Some(r) => {
+        for (kind, group) in groups {
+            let Some(provider) = self.provider_for(kind) else {
+                fail_count += group.len();
+                continue;
+            };
+            let results = provider.delete_sessions(&group, self.allow_local_delete);
+            let mut results_iter = results.into_iter();
+            for session in group {
+                let Some(res) = results_iter.next() else {
                     fail_count += 1;
-                    last_err = r.detail;
-                }
-                None => {
+                    continue;
+                };
+                if res.ok {
+                    let key = session.key();
+                    self.marked.remove(&key);
+                    if let Some(updated) = res.updated_session {
+                        if let Some(slot) = self.sessions.iter_mut().find(|s| s.key() == key) {
+                            let mut replacement = updated;
+                            if replacement.cwd == slot.cwd {
+                                replacement.is_current_dir =
+                                    slot.is_current_dir || replacement.is_current_dir;
+                            }
+                            if replacement.runtime_state == SessionRuntimeState::Orphan {
+                                transitioned_to_orphan += 1;
+                            } else {
+                                updated_other += 1;
+                            }
+                            *slot = replacement;
+                        }
+                    } else {
+                        deleted_keys.insert(key);
+                    }
+                } else {
                     fail_count += 1;
+                    last_err = res.detail;
                 }
             }
         }
@@ -805,23 +1182,42 @@ impl TuiApp {
         if !deleted_keys.is_empty() {
             self.sessions.retain(|s| !deleted_keys.contains(&s.key()));
             self.marked.retain(|k| !deleted_keys.contains(k));
+        }
+        if deleted_count > 0 || transitioned_to_orphan > 0 || updated_other > 0 {
             self.data_advice_cache.clear();
         }
 
         let new_visible_count = self.visible_sessions().len();
         self.clamp_session_selection(new_visible_count);
 
-        let mut parts = vec![format!("已删除 {deleted_count} 个会话")];
+        let mut parts = Vec::new();
+        if deleted_count > 0 || (transitioned_to_orphan == 0 && updated_other == 0) {
+            parts.push(format!("已删除 {deleted_count} 个会话"));
+        }
+        if transitioned_to_orphan > 0 {
+            parts.push(format!(
+                "已删除主记录并转为 orphan 孤儿会话 {transitioned_to_orphan} 个"
+            ));
+        }
+        if updated_other > 0 {
+            parts.push(format!("已更新状态 {updated_other} 个会话"));
+        }
         if fail_count > 0 {
             parts.push(format!("失败 {fail_count} 个（{last_err}）"));
         }
-        if skipped_unsupported > 0 {
-            parts.push(format!("已跳过不支持删除的 {skipped_unsupported} 个会话"));
+        let total_skipped = skipped_running + skipped_needs_local + skipped_unavailable;
+        if total_skipped > 0 {
+            parts.push(format!(
+                "已跳过 {total_skipped} 个不支持删除的会话（运行中 {skipped_running}，需授权 {skipped_needs_local}，不可删 {skipped_unavailable}）"
+            ));
         }
         self.status_message = Some(parts.join("；"));
     }
 
     fn handle_data_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(_)) {
+            return;
+        }
         let is_virtual = self.data_provider_idx.is_none();
         let count = if is_virtual {
             self.visible_virtual_roots().len()
@@ -1029,22 +1425,54 @@ impl TuiApp {
         };
 
         if entry.action == "会话" {
+            let had_quick_filter = self.quick_filter != QuickFilter::All;
+            let had_query = !self.session_query.is_empty();
             self.view = ActiveView::Sessions;
             self.source_filter = Some(entry.source);
+            self.quick_filter = QuickFilter::All;
+            if had_query {
+                self.session_query.clear();
+            }
             self.session_sort = SortKey::Size;
             self.session_desc = true;
             self.session_selected = 0;
             self.session_offset = 0;
-            self.status_message = Some(format!(
-                "已跳转至 {} 会话视图（按大小倒序）",
-                entry.source.label()
-            ));
+            let mut notes = Vec::new();
+            if had_quick_filter {
+                notes.push("已重置快捷筛选");
+            }
+            if had_query {
+                notes.push("已清空原搜索词");
+            }
+            self.status_message = Some(if notes.is_empty() {
+                format!("已跳转至 {} 会话视图（按大小倒序）", entry.source.label())
+            } else {
+                format!(
+                    "已跳转至 {} 会话视图（按大小倒序；{}）",
+                    entry.source.label(),
+                    notes.join("、")
+                )
+            });
             return;
         }
 
         if entry.action == "清理"
             && let Some(target) = entry.purge_target.clone()
         {
+            let target_canon = canonical_directory(Path::new(&target));
+            let has_running = self.sessions.iter().any(|s| {
+                s.source == ProviderKind::Claude
+                    && s.runtime_state == SessionRuntimeState::Running
+                    && !s.cwd.is_empty()
+                    && canonical_directory(Path::new(&s.cwd)) == target_canon
+            });
+            if has_running {
+                self.status_message = Some(format!(
+                    "检测到项目 {} 存在正在运行的 Claude 会话，禁止执行 purge",
+                    shorten_home(&target)
+                ));
+                return;
+            }
             let Some(provider) = self.providers.get(idx) else {
                 return;
             };
@@ -1116,10 +1544,18 @@ impl TuiApp {
             ])
             .split(area);
 
+        let visible_sessions = if self.view == ActiveView::Sessions {
+            self.visible_sessions()
+        } else {
+            Vec::new()
+        };
+
         self.render_top_bar(frame, chunks[0]);
-        self.render_context_bar(frame, chunks[1]);
+        self.render_context_bar(frame, chunks[1], &visible_sessions);
         match self.view {
-            ActiveView::Sessions => self.render_sessions_table(frame, chunks[2], chunks[3]),
+            ActiveView::Sessions => {
+                self.render_sessions_table(frame, chunks[2], chunks[3], &visible_sessions)
+            }
             ActiveView::Data => self.render_data_table(frame, chunks[2], chunks[3]),
         }
         self.render_bottom_bar(frame, chunks[4]);
@@ -1165,8 +1601,8 @@ impl TuiApp {
 
         if self.allow_local_delete {
             let badge = "[允许本地删除]";
-            let left_w: usize = spans.iter().map(|s| crate::fs_util::display_width(&s.content)).sum();
-            let badge_w = crate::fs_util::display_width(badge);
+            let left_w: usize = spans.iter().map(|s| display_width(&s.content)).sum();
+            let badge_w = display_width(badge);
             let pad = (area.width as usize).saturating_sub(left_w + badge_w + 1);
             spans.push(Span::raw(" ".repeat(pad)));
             spans.push(Span::styled(
@@ -1183,34 +1619,62 @@ impl TuiApp {
         frame.render_widget(bar, area);
     }
 
-    fn render_context_bar(&self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_context_bar(&self, frame: &mut Frame<'_>, area: Rect, visible_sessions: &[Session]) {
         let width = area.width as usize;
         let (left, right) = match self.view {
             ActiveView::Sessions => {
                 let mut counts: HashMap<ProviderKind, usize> = HashMap::new();
+                let mut cur_dir_count = 0usize;
                 for s in &self.sessions {
                     *counts.entry(s.source).or_insert(0) += 1;
+                    if s.is_current_dir {
+                        cur_dir_count += 1;
+                    }
                 }
                 let mut count_parts = Vec::new();
                 for p in &self.providers {
                     let c = counts.get(&p.kind()).copied().unwrap_or(0);
                     count_parts.push(format!("{}:{c}", p.kind().as_str()));
                 }
-                let mut left_parts = vec![count_parts.join(" ")];
+                let mut left_parts = Vec::new();
+                let mut deferred_marked: Option<String> = None;
+                if !self.marked.is_empty() {
+                    let visible_keys: HashSet<(ProviderKind, String)> =
+                        visible_sessions.iter().map(Session::key).collect();
+                    let hidden_marked_count = self
+                        .marked
+                        .iter()
+                        .filter(|k| !visible_keys.contains(k))
+                        .count();
+                    if hidden_marked_count > 0 {
+                        left_parts.push(format!(
+                            "已选:{}(含隐藏:{hidden_marked_count})",
+                            self.marked.len()
+                        ));
+                    } else {
+                        deferred_marked = Some(format!("已选:{}", self.marked.len()));
+                    }
+                }
+                left_parts.push(count_parts.join(" "));
+                if cur_dir_count > 0 {
+                    left_parts.push(format!("当前目录:{cur_dir_count}"));
+                }
+                if let Some(marked_str) = deferred_marked {
+                    left_parts.push(marked_str);
+                }
                 if let Some(src) = self.source_filter {
                     left_parts.push(format!("源:{}", src.as_str()));
+                }
+                if self.quick_filter != QuickFilter::All {
+                    left_parts.push(format!("筛选:{}", self.quick_filter.label()));
                 }
                 if !self.session_query.is_empty() {
                     left_parts.push(format!("搜索:{}", self.session_query));
                 }
-                if !self.marked.is_empty() {
-                    left_parts.push(format!("已选:{}", self.marked.len()));
-                }
-                let visible = self.visible_sessions();
                 let arrow = if self.session_desc { "↓" } else { "↑" };
                 let right = format!(
                     "{} │ 排序:{}{arrow}",
-                    session_size_summary(&visible),
+                    compact_session_size_summary(visible_sessions),
                     self.session_sort.as_str()
                 );
                 (left_parts.join(" │ "), right)
@@ -1252,16 +1716,22 @@ impl TuiApp {
             }
         };
 
-        let right_w = crate::fs_util::display_width(&right);
+        let right_w = display_width(&right);
         let left_w = width.saturating_sub(right_w + 2);
         let line = format!(" {} {}", fit_text(&left, left_w), right);
         let bar = Paragraph::new(line).style(Style::default().fg(Color::Yellow));
         frame.render_widget(bar, area);
     }
 
-    fn render_sessions_table(&mut self, frame: &mut Frame<'_>, header_area: Rect, body_area: Rect) {
+    fn render_sessions_table(
+        &mut self,
+        frame: &mut Frame<'_>,
+        header_area: Rect,
+        body_area: Rect,
+        visible: &[Session],
+    ) {
         let width = header_area.width as usize;
-        let (title_w, cwd_w) = session_column_widths(width);
+        let layout = session_table_layout(width);
         let arrow = if self.session_desc { "↓" } else { "↑" };
         let col_label = |key: SortKey, name: &str| -> String {
             if self.session_sort == key {
@@ -1271,21 +1741,35 @@ impl TuiApp {
             }
         };
 
-        let mut header = format!(
-            "  {} {} {:>7} {}  {}",
+        let mut header_parts = vec![
+            "  ".to_string(),
             fit_text(&col_label(SortKey::Source, "SRC"), 6),
-            fit_text(&col_label(SortKey::Status, "STATE"), 8),
-            col_label(SortKey::Size, "SIZE"),
-            fit_text(&col_label(SortKey::Updated, "UPDATED"), 16),
-            fit_text(&col_label(SortKey::Title, "NAME / INTRO"), title_w),
-        );
-        if cwd_w > 0 {
-            header.push_str("  ");
-            header.push_str(&fit_text(&col_label(SortKey::Cwd, "CWD"), cwd_w));
+            " ".to_string(),
+            fit_text(&col_label(SortKey::Status, "STATUS"), 8),
+            " ".to_string(),
+            fit_text(&col_label(SortKey::Delete, "DEL"), 6),
+            " ".to_string(),
+            format!("{:>7}", col_label(SortKey::Size, "SIZE")),
+            " ".to_string(),
+        ];
+        if layout.updated_width > 0 {
+            header_parts.push(fit_text(
+                &col_label(SortKey::Updated, "UPDATED"),
+                layout.updated_width,
+            ));
+            header_parts.push("  ".to_string());
+        }
+        header_parts.push(fit_text(
+            &col_label(SortKey::Title, "NAME / INTRO"),
+            layout.title_width,
+        ));
+        if layout.cwd_width > 0 {
+            header_parts.push("  ".to_string());
+            header_parts.push(fit_text(&col_label(SortKey::Cwd, "CWD"), layout.cwd_width));
         }
 
         frame.render_widget(
-            Paragraph::new(header).style(
+            Paragraph::new(header_parts.concat()).style(
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -1293,10 +1777,10 @@ impl TuiApp {
             header_area,
         );
 
-        let visible = self.visible_sessions();
         let rows_height = body_area.height as usize;
         if visible.is_empty() {
-            let empty = Paragraph::new(" （没有匹配的会话）").style(Style::default().fg(Color::DarkGray));
+            let empty =
+                Paragraph::new(" （没有匹配的会话）").style(Style::default().fg(Color::DarkGray));
             frame.render_widget(empty, body_area);
             return;
         }
@@ -1317,40 +1801,101 @@ impl TuiApp {
             .skip(self.session_offset)
             .take(rows_height)
         {
-            let marker = if self.marked.contains(&session.key()) {
-                "* "
-            } else {
-                "  "
-            };
-            let updated = session
-                .updated
-                .with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string();
-            let mut row = format!(
-                "{marker}{} {} {:>7} {}  {}",
-                fit_text(session.source.as_str(), 6),
-                fit_text(&session.state, 8),
-                human_size(session.size_bytes),
-                fit_text(&updated, 16),
-                fit_text(&session.title, title_w),
-            );
-            if cwd_w > 0 {
-                row.push_str("  ");
-                row.push_str(&fit_text_end(&shorten_home(&session.cwd), cwd_w));
-            }
+            let is_selected = i == self.session_selected;
+            let is_marked = self.marked.contains(&session.key());
+            let del_mode = evaluate_delete_policy(session, self.allow_local_delete).mode;
 
-            let style = if i == self.session_selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if self.marked.contains(&session.key()) {
+            let selected_style = Style::default()
+                .fg(Color::Black)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD);
+            let base_style = if is_selected {
+                selected_style
+            } else if is_marked {
                 Style::default().fg(Color::LightYellow)
             } else {
                 Style::default()
             };
-            lines.push(Line::from(Span::styled(row, style)));
+            let marker_style = if is_selected {
+                selected_style
+            } else if is_marked {
+                Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let status_style = if is_selected {
+                selected_style
+            } else {
+                runtime_state_style(session.runtime_state)
+            };
+            let del_style = if is_selected {
+                selected_style
+            } else {
+                delete_mode_style(del_mode)
+            };
+            let cur_dir_style = if is_selected {
+                selected_style
+            } else {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            };
+
+            let marker = if is_marked { "* " } else { "  " };
+            let mut spans = vec![
+                Span::styled(marker, marker_style),
+                Span::styled(fit_text(session.source.as_str(), 6), base_style),
+                Span::styled(" ", base_style),
+                Span::styled(fit_text(session.runtime_state.as_str(), 8), status_style),
+                Span::styled(" ", base_style),
+                Span::styled(fit_text(del_mode.tui_label(), 6), del_style),
+                Span::styled(" ", base_style),
+                Span::styled(format!("{:>7}", human_size(session.size_bytes)), base_style),
+                Span::styled(" ", base_style),
+            ];
+
+            if layout.updated_width > 0 {
+                let fmt = if layout.updated_width >= 16 {
+                    "%Y-%m-%d %H:%M"
+                } else {
+                    "%m-%d %H:%M"
+                };
+                let updated = session.updated.with_timezone(&Local).format(fmt).to_string();
+                spans.push(Span::styled(
+                    fit_text(&updated, layout.updated_width),
+                    base_style,
+                ));
+                spans.push(Span::styled("  ", base_style));
+            }
+
+            if layout.title_width >= 4 {
+                if session.is_current_dir {
+                    spans.push(Span::styled("@ ", cur_dir_style));
+                } else {
+                    spans.push(Span::styled("  ", base_style));
+                }
+                spans.push(Span::styled(
+                    fit_text(&session.title, layout.title_width - 2),
+                    base_style,
+                ));
+            } else {
+                spans.push(Span::styled(
+                    fit_text(&session.title, layout.title_width),
+                    base_style,
+                ));
+            }
+
+            if layout.cwd_width > 0 {
+                spans.push(Span::styled("  ", base_style));
+                spans.push(Span::styled(
+                    fit_text_end(&shorten_home(&session.cwd), layout.cwd_width),
+                    base_style,
+                ));
+            }
+
+            lines.push(Line::from(spans));
         }
 
         frame.render_widget(Paragraph::new(lines), body_area);
@@ -1519,21 +2064,26 @@ impl TuiApp {
     fn render_bottom_bar(&self, frame: &mut Frame<'_>, area: Rect) {
         let (text, style) = if self.search_active {
             (
-                format!(" /{}█  [Enter 确认  Esc 取消/清除]", self.search_input),
+                format!(
+                    " /{}█  [Enter 确认  Esc 取消/清除  支持空格AND与 src:/status:/state:/del:/cwd:]",
+                    self.search_input
+                ),
                 Style::default().fg(Color::Black).bg(Color::Yellow),
             )
         } else if let Some(msg) = &self.status_message {
             (
                 format!(" {msg}"),
-                Style::default().fg(Color::LightCyan).bg(Color::Rgb(24, 28, 36)),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .bg(Color::Rgb(24, 28, 36)),
             )
         } else {
             let hint = match self.view {
                 ActiveView::Sessions => {
-                    " j/k 移动  Space 标记  s 筛选源  1-6/o 排序  / 搜索  a 归档  d 删除  r 恢复  Tab 数据  ? 帮助  q 退出"
+                    " / 搜索  f 筛选  s 源  0-7/o 排序  Space 标记  a 归档  d 删除  r 恢复  Ctrl+R 刷新  Tab 数据  ? 帮助"
                 }
                 ActiveView::Data => {
-                    " j/k 移动  Enter/l 进入  h/← 返回  1-4/o 排序  / 搜索  i 详情  R 建议  d 操作  Tab 会话  ? 帮助  q 退出"
+                    " j/k 移动  Enter/l 进入  h/← 返回  1-4/o 排序  / 搜索  i 详情  R 建议  d 操作  Ctrl+R 刷新  Tab 会话  ? 帮助"
                 }
             };
             (
@@ -1546,143 +2096,447 @@ impl TuiApp {
     }
 
     fn render_overlay(&self, frame: &mut Frame<'_>, area: Rect, overlay: &Overlay) {
-        let modal_area = centered_rect(80, 70, area);
-        frame.render_widget(Clear, modal_area);
+        match overlay {
+            Overlay::SessionDetail { session, preview } => {
+                let modal_area = centered_rect(88, 84, area);
+                frame.render_widget(Clear, modal_area);
 
-        let (title, lines, border_color) = match overlay {
-            Overlay::SessionDetail(s) => {
-                let mut rows = vec![
-                    format!("来源: {}", s.source.label()),
-                    format!("会话 ID: {}", s.session_id),
-                    format!("状态: {} ({})", s.state, s.status),
-                    format!(
+                let assessment = evaluate_delete_policy(session, self.allow_local_delete);
+                let inner_w = modal_area.width.saturating_sub(2) as usize;
+                let inner_h = modal_area.height.saturating_sub(2) as usize;
+                let body_h = inner_h.saturating_sub(1);
+
+                let mut body_lines = vec![
+                    Line::from(format!("来源: {}", session.source.label())),
+                    Line::from(format!("会话 ID: {}", session.session_id)),
+                    Line::from(format!(
+                        "状态: {} (原始: {}, state: {})",
+                        session.runtime_state.as_str(),
+                        session.status,
+                        session.state
+                    )),
+                    Line::from(format!(
+                        "可删性: {} — {}",
+                        assessment.mode.tui_label(),
+                        assessment.reason
+                    )),
+                    Line::from(format!(
                         "更新时间: {}",
-                        s.updated.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
-                    ),
-                    format!("大小: {}", human_size(s.size_bytes)),
-                    format!("工作目录: {}", shorten_home(&s.cwd)),
-                    format!(
+                        session
+                            .updated
+                            .with_timezone(&Local)
+                            .format("%Y-%m-%d %H:%M:%S")
+                    )),
+                    Line::from(format!("大小: {}", human_size(session.size_bytes))),
+                    Line::from(format!(
+                        "工作目录: {}{}",
+                        shorten_home(&session.cwd),
+                        if session.is_current_dir {
+                            " [当前目录]"
+                        } else {
+                            ""
+                        }
+                    )),
+                    Line::from(format!(
                         "本地路径: {}",
-                        s.path
+                        session
+                            .path
                             .as_deref()
                             .map(|p| shorten_home(&p.to_string_lossy()))
                             .unwrap_or_else(|| "无".to_string())
-                    ),
-                    format!("名称/简介: {}", s.title),
+                    )),
+                    Line::from(format!("名称/简介: {}", session.title)),
                 ];
-                if let Some(err) = &s.size_error {
-                    rows.push(format!("大小说明: {err}"));
+                if let Some(err) = &session.size_error {
+                    body_lines.push(Line::from(format!("大小说明: {err}")));
                 }
-                rows.push(String::new());
-                rows.push("按 Esc / q / h 返回".to_string());
-                (" 会话详情 ", rows, Color::Cyan)
-            }
-            Overlay::DataDetail(e) => {
-                let mut rows = vec![
-                    format!("来源: {}", e.source.label()),
-                    format!("路径: {}", shorten_home(&e.path.to_string_lossy())),
-                    format!("类型: {}", e.kind),
-                    format!(
-                        "估算大小: {}{}",
-                        human_size(Some(e.size_bytes)),
-                        if e.complete { "" } else { "（扫描不完整）" }
-                    ),
-                    format!("处理方式: {}", e.action),
-                    format!("说明: {}", e.description),
-                    format!("删除影响: {}", e.impact),
-                    format!("判断依据: {}", e.basis),
-                ];
-                if let Some(target) = &e.purge_target {
-                    rows.push(format!("可清理项目路径: {}", shorten_home(target)));
+
+                body_lines.push(Line::from(Span::styled(
+                    "--- 近期对话预览 ---",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )));
+
+                if preview.is_empty() {
+                    body_lines.push(Line::from(Span::styled(
+                        "  （暂无可预览的对话内容）",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                } else {
+                    let meta_rows = body_lines.len();
+                    let avail_rows = body_h.saturating_sub(meta_rows).max(2);
+                    let mut selected_msgs: Vec<&PreviewMessage> = Vec::new();
+                    if preview.len() <= avail_rows {
+                        selected_msgs.extend(preview.iter());
+                    } else {
+                        selected_msgs.push(&preview[0]);
+                        let tail_start = preview.len().saturating_sub(avail_rows - 1);
+                        selected_msgs.extend(preview[tail_start.max(1)..].iter());
+                    }
+                    let per_msg_lines = if avail_rows >= selected_msgs.len() * 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    let max_text_w = inner_w
+                        .saturating_sub(9)
+                        .saturating_mul(per_msg_lines)
+                        .max(20);
+                    for msg in selected_msgs {
+                        let normalized = crate::fs_util::normalize_text(&msg.text);
+                        let fitted = fit_text(&normalized, max_text_w).trim_end().to_string();
+                        let role_style = if msg.role == "用户" {
+                            Style::default().fg(Color::Yellow)
+                        } else {
+                            Style::default().fg(Color::Green)
+                        };
+                        body_lines.push(Line::from(vec![
+                            Span::styled(format!("  [{}] ", msg.role), role_style),
+                            Span::raw(fitted),
+                        ]));
+                    }
                 }
-                rows.push(String::new());
-                rows.push("按 Esc / q / h 返回".to_string());
-                (" 数据项详情 ", rows, Color::Cyan)
-            }
-            Overlay::Help => (
-                " 快捷键帮助 ",
-                vec![
-                    "Tab          切换会话 / 数据视图".to_string(),
-                    "j/k, ↑/↓     上下移动；PgUp/PgDn 翻页；g/G 首尾".to_string(),
-                    "s            循环筛选来源（全部 / Codex / AGY / Claude）".to_string(),
-                    "1-6 / 1-4    选择排序列；</> 切换列；o 切换升降序".to_string(),
-                    "/  Esc       搜索；Esc 取消或清除搜索".to_string(),
-                    "Space        标记/取消标记会话（供批量 a/d 操作）".to_string(),
-                    "a / d / r    归档恢复 / 删除 / 进入恢复会话".to_string(),
-                    "Enter/l, h   进入详情或目录 / 返回上级目录".to_string(),
-                    "i / R        数据项详情 / 查看当前工具数据目录建议".to_string(),
-                    "q            返回或退出".to_string(),
-                ],
-                Color::Cyan,
-            ),
-            Overlay::DataAdvice { title, lines } => {
-                let mut rows = lines.clone();
-                rows.push(String::new());
-                rows.push("按 Esc / q / h 返回".to_string());
-                (title.as_str(), rows, Color::Yellow)
+
+                let footer = Line::from(Span::styled(
+                    " r 恢复  d 删除  Esc/q/h 返回",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                render_split_modal(frame, modal_area, " 会话详情 ", Color::Cyan, body_lines, footer);
             }
             Overlay::ConfirmDeleteOfficial {
                 targets,
-                skipped_unsupported,
+                skipped_running,
+                skipped_needs_local,
+                skipped_unavailable,
                 size_summary,
             } => {
-                let mut rows = vec![
-                    format!("确认通过官方接口永久删除 {} 个会话？", targets.len()),
-                    format!("大小汇总: {size_summary}"),
+                let modal_area = centered_rect(84, 78, area);
+                frame.render_widget(Clear, modal_area);
+
+                let mut body_lines = vec![
+                    Line::from(format!(
+                        "确认通过官方接口永久删除 {} 个会话？",
+                        targets.len()
+                    )),
+                    Line::from(format!("大小汇总: {size_summary}")),
                 ];
-                if *skipped_unsupported > 0 {
-                    rows.push(format!("已跳过不支持删除的 {skipped_unsupported} 个会话"));
+                if let Some(skipped_line) = format_skipped_summary(
+                    *skipped_running,
+                    *skipped_needs_local,
+                    *skipped_unavailable,
+                ) {
+                    body_lines.push(Line::from(skipped_line));
                 }
-                rows.push(String::new());
-                rows.push("[y/N/A=本次运行以后全部是]".to_string());
-                (" 确认删除 ", rows, Color::LightRed)
+                body_lines.push(Line::from("待删目标预览:"));
+                body_lines.extend(build_target_preview_lines(
+                    targets,
+                    self.allow_local_delete,
+                    modal_area.width.saturating_sub(4) as usize,
+                ));
+
+                let footer = Line::from(Span::styled(
+                    " [y/N/A=本次运行以后全部是]",
+                    Style::default()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                render_split_modal(
+                    frame,
+                    modal_area,
+                    " 确认删除 ",
+                    Color::LightRed,
+                    body_lines,
+                    footer,
+                );
             }
-            Overlay::ConfirmDeleteLocal {
+            Overlay::ConfirmDeleteStrict {
                 official_targets,
                 local_targets,
-                skipped_unsupported,
+                unknown_count,
+                hidden_count,
+                skipped_running,
+                skipped_needs_local,
+                skipped_unavailable,
                 size_summary,
             } => {
-                let mut rows = vec![
-                    "⚠ 警告：含本地文件/目录删除，可能遗留外部索引引用！".to_string(),
-                    format!(
-                        "待删除：官方删除 {} 个，本地删除 {} 个（总大小 {size_summary}）",
-                        official_targets.len(),
-                        local_targets.len()
-                    ),
-                ];
-                if *skipped_unsupported > 0 {
-                    rows.push(format!("已跳过不支持删除的 {skipped_unsupported} 个会话"));
+                let modal_area = centered_rect(84, 78, area);
+                frame.render_widget(Clear, modal_area);
+
+                let has_local = !local_targets.is_empty();
+                let title = if has_local {
+                    " 确认本地/高风险删除 "
+                } else {
+                    " 确认高风险删除 "
+                };
+                let border_color = if has_local {
+                    Color::Red
+                } else {
+                    Color::LightRed
+                };
+
+                let mut body_lines = Vec::new();
+                if has_local {
+                    body_lines.push(Line::from(Span::styled(
+                        "⚠ 含本地文件/目录删除，可能遗留外部索引引用",
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    )));
                 }
-                rows.push(String::new());
-                rows.push("确认执行？[y/N]（本地删除不支持 A 全部是）".to_string());
-                (" 确认本地删除 ", rows, Color::Red)
+                if *unknown_count > 0 {
+                    body_lines.push(Line::from(Span::styled(
+                        format!("⚠ 含 {unknown_count} 个运行状态未知会话，未能确认是否正在运行"),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+                if *hidden_count > 0 {
+                    body_lines.push(Line::from(Span::styled(
+                        format!("⚠ 含 {hidden_count} 个被当前搜索/筛选隐藏的已标记会话"),
+                        Style::default()
+                            .fg(Color::LightMagenta)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+                body_lines.push(Line::from(format!(
+                    "待删除：官方删除 {} 个，本地删除 {} 个（总大小 {size_summary}）",
+                    official_targets.len(),
+                    local_targets.len()
+                )));
+                if let Some(skipped_line) = format_skipped_summary(
+                    *skipped_running,
+                    *skipped_needs_local,
+                    *skipped_unavailable,
+                ) {
+                    body_lines.push(Line::from(skipped_line));
+                }
+
+                let mut combined = Vec::with_capacity(official_targets.len() + local_targets.len());
+                combined.extend(official_targets.iter().cloned());
+                combined.extend(local_targets.iter().cloned());
+                body_lines.push(Line::from("待删目标预览:"));
+                body_lines.extend(build_target_preview_lines(
+                    &combined,
+                    self.allow_local_delete,
+                    modal_area.width.saturating_sub(4) as usize,
+                ));
+
+                let footer = Line::from(Span::styled(
+                    " 确认执行？[y/N]（高风险操作不支持 A 全部是）",
+                    Style::default().fg(border_color).add_modifier(Modifier::BOLD),
+                ));
+                render_split_modal(frame, modal_area, title, border_color, body_lines, footer);
             }
             Overlay::ConfirmPurge {
                 target_path,
                 preview,
                 ..
             } => {
-                let rows = vec![
-                    format!("目标项目: {}", shorten_home(target_path)),
-                    "--- dry-run 预览 ---".to_string(),
-                    preview.clone(),
-                    String::new(),
-                    "确认执行 claude purge --yes？[y/N]（不支持 A）".to_string(),
-                ];
-                (" 确认清理 Claude 项目 ", rows, Color::LightRed)
-            }
-        };
+                let modal_area = centered_rect(84, 78, area);
+                frame.render_widget(Clear, modal_area);
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(Style::default().fg(border_color));
-        let paragraph = Paragraph::new(lines.join("\n"))
-            .block(block)
-            .wrap(Wrap { trim: false });
-        frame.render_widget(paragraph, modal_area);
+                let mut body_lines = vec![
+                    Line::from(format!("目标项目: {}", shorten_home(target_path))),
+                    Line::from("--- dry-run 预览 ---"),
+                ];
+                for line in preview.lines() {
+                    body_lines.push(Line::from(line.to_string()));
+                }
+                let footer = Line::from(Span::styled(
+                    " 确认执行 claude purge --yes？[y/N]（不支持 A）",
+                    Style::default()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                render_split_modal(
+                    frame,
+                    modal_area,
+                    " 确认清理 Claude 项目 ",
+                    Color::LightRed,
+                    body_lines,
+                    footer,
+                );
+            }
+            _ => {
+                let modal_area = centered_rect(84, 78, area);
+                frame.render_widget(Clear, modal_area);
+
+                let (title, lines, border_color) = match overlay {
+                    Overlay::DataDetail(e) => {
+                        let mut rows = vec![
+                            format!("来源: {}", e.source.label()),
+                            format!("路径: {}", shorten_home(&e.path.to_string_lossy())),
+                            format!("类型: {}", e.kind),
+                            format!(
+                                "估算大小: {}{}",
+                                human_size(Some(e.size_bytes)),
+                                if e.complete { "" } else { "（扫描不完整）" }
+                            ),
+                            format!("处理方式: {}", e.action),
+                            format!("说明: {}", e.description),
+                            format!("删除影响: {}", e.impact),
+                            format!("判断依据: {}", e.basis),
+                        ];
+                        if let Some(target) = &e.purge_target {
+                            rows.push(format!("可清理项目路径: {}", shorten_home(target)));
+                        }
+                        rows.push(String::new());
+                        rows.push("按 Esc / q / h 返回".to_string());
+                        (" 数据项详情 ", rows, Color::Cyan)
+                    }
+                    Overlay::Help => (
+                        " 快捷键帮助 ",
+                        vec![
+                            "Tab          切换会话 / 数据视图".to_string(),
+                            "j/k, ↑/↓     上下移动；PgUp/PgDn 翻页；g/G 首尾".to_string(),
+                            "s / f        循环筛选来源 / 快捷筛选（全部/当前目录/可删/运行中）"
+                                .to_string(),
+                            "0-7 / 1-4    选择排序列（0 智能）；</> 切换列；o 切换升降序"
+                                .to_string(),
+                            "/  Esc       搜索（空格AND及 src:/status:/state:/del:/cwd:）；Esc 分步清空"
+                                .to_string(),
+                            "Space        标记/取消标记会话（供批量 a/d 操作）".to_string(),
+                            "a / d / r    归档恢复 / 删除 / 进入恢复会话".to_string(),
+                            "Ctrl+R       刷新会话列表（或当前数据目录）".to_string(),
+                            "Enter/l, h   进入详情（支持预览与 r/d）或目录 / 返回上级".to_string(),
+                            "i / R        数据项详情 / 查看当前工具数据目录建议".to_string(),
+                            "q            返回或退出".to_string(),
+                        ],
+                        Color::Cyan,
+                    ),
+                    Overlay::DataAdvice { title, lines } => {
+                        let mut rows = lines.clone();
+                        rows.push(String::new());
+                        rows.push("按 Esc / q / h 返回".to_string());
+                        (title.as_str(), rows, Color::Yellow)
+                    }
+                    Overlay::SessionDetail { .. }
+                    | Overlay::ConfirmDeleteOfficial { .. }
+                    | Overlay::ConfirmDeleteStrict { .. }
+                    | Overlay::ConfirmPurge { .. } => unreachable!(),
+                };
+
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title(title)
+                    .border_style(Style::default().fg(border_color));
+                let paragraph = Paragraph::new(lines.join("\n"))
+                    .block(block)
+                    .wrap(Wrap { trim: false });
+                frame.render_widget(paragraph, modal_area);
+            }
+        }
     }
+}
+
+fn runtime_state_style(state: SessionRuntimeState) -> Style {
+    match state {
+        SessionRuntimeState::Running => Style::default()
+            .fg(Color::LightGreen)
+            .add_modifier(Modifier::BOLD),
+        SessionRuntimeState::Idle => Style::default().fg(Color::Green),
+        SessionRuntimeState::Archived => Style::default().fg(Color::DarkGray),
+        SessionRuntimeState::Orphan => Style::default().fg(Color::Yellow),
+        SessionRuntimeState::Unknown => Style::default().fg(Color::LightYellow),
+    }
+}
+
+fn delete_mode_style(mode: DeleteMode) -> Style {
+    match mode {
+        DeleteMode::Official => Style::default().fg(Color::Cyan),
+        DeleteMode::Local => Style::default().fg(Color::LightRed),
+        DeleteMode::BlockedRunning => Style::default().fg(Color::Red),
+        DeleteMode::NeedsLocalFlag => Style::default().fg(Color::Yellow),
+        DeleteMode::Unavailable => Style::default().fg(Color::DarkGray),
+    }
+}
+
+fn format_skipped_summary(
+    skipped_running: usize,
+    skipped_needs_local: usize,
+    skipped_unavailable: usize,
+) -> Option<String> {
+    let total = skipped_running + skipped_needs_local + skipped_unavailable;
+    if total == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if skipped_running > 0 {
+        parts.push(format!("运行中禁删 {skipped_running} 个"));
+    }
+    if skipped_needs_local > 0 {
+        parts.push(format!("需授权 {skipped_needs_local} 个"));
+    }
+    if skipped_unavailable > 0 {
+        parts.push(format!("不可删 {skipped_unavailable} 个"));
+    }
+    Some(format!("已跳过 {total} 个不支持删除的会话（{}）", parts.join("，")))
+}
+
+fn build_target_preview_lines(
+    targets: &[Session],
+    allow_local_delete: bool,
+    inner_width: usize,
+) -> Vec<Line<'static>> {
+    const MAX_PREVIEW_TARGETS: usize = 4;
+    let total = targets.len();
+    let title_budget = (inner_width / 3).clamp(14, 24);
+    let cwd_budget = inner_width.saturating_sub(title_budget + 28).clamp(10, 22);
+
+    let mut lines: Vec<Line<'static>> = targets
+        .iter()
+        .take(MAX_PREVIEW_TARGETS)
+        .map(|s| {
+            let del_label = evaluate_delete_policy(s, allow_local_delete)
+                .mode
+                .tui_label();
+            let title_or_id = if s.title.trim().is_empty() {
+                s.session_id.as_str()
+            } else {
+                s.title.as_str()
+            };
+            Line::from(format!(
+                "  - {} [{}|{}] {} ({})",
+                s.source.as_str(),
+                s.runtime_state.as_str(),
+                del_label,
+                fit_text(title_or_id, title_budget).trim_end(),
+                fit_text_end(&shorten_home(&s.cwd), cwd_budget).trim_end(),
+            ))
+        })
+        .collect();
+
+    if total > MAX_PREVIEW_TARGETS {
+        lines.push(Line::from(format!("  …等共 {total} 个")));
+    }
+    lines
+}
+
+fn render_split_modal(
+    frame: &mut Frame<'_>,
+    modal_area: Rect,
+    title: &str,
+    border_color: Color,
+    body_lines: Vec<Line<'_>>,
+    footer: Line<'_>,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(modal_area);
+    frame.render_widget(block, modal_area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+
+    let body = Paragraph::new(body_lines).wrap(Wrap { trim: false });
+    frame.render_widget(body, chunks[0]);
+    frame.render_widget(Paragraph::new(footer), chunks[1]);
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1722,6 +2576,9 @@ pub fn run_tui(
     providers: Vec<Box<dyn Provider>>,
     sessions: Vec<Session>,
     allow_local_delete: bool,
+    directory_filter: Option<PathBuf>,
+    launch_cwd: Option<PathBuf>,
+    initial_query: String,
 ) -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -1729,7 +2586,14 @@ pub fn run_tui(
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = TuiApp::new(providers, sessions, allow_local_delete);
+    let mut app = TuiApp::new(
+        providers,
+        sessions,
+        allow_local_delete,
+        directory_filter,
+        launch_cwd,
+        initial_query,
+    );
     let result = (|| -> io::Result<()> {
         loop {
             terminal.draw(|frame| app.render(frame))?;
@@ -1738,10 +2602,22 @@ pub fn run_tui(
                 break;
             }
 
-            if event::poll(Duration::from_millis(100))?
-                && let Event::Key(key) = event::read()?
-            {
-                app.handle_key(key);
+            if let Some(target) = app.pending_refresh.take() {
+                let prev_status = app.status_message.clone();
+                let refresh_label = match target {
+                    RefreshTarget::All => "正在刷新全部来源会话...".to_string(),
+                    RefreshTarget::Single(kind) => format!("正在刷新 {} 会话...", kind.label()),
+                };
+                app.status_message = Some(refresh_label);
+                terminal.draw(|frame| app.render(frame))?;
+
+                app.execute_refresh(target);
+                app.status_message = match (prev_status, app.status_message.take()) {
+                    (Some(prev), Some(curr)) => Some(format!("{prev}；{curr}")),
+                    (Some(prev), None) => Some(prev),
+                    (None, curr) => curr,
+                };
+                continue;
             }
 
             if let Some(req) = app.pending_resume.take() {
@@ -1755,6 +2631,15 @@ pub fn run_tui(
                 enable_raw_mode()?;
                 terminal.clear()?;
                 app.status_message = Some(status_msg);
+                app.last_resumed_key = Some((req.source, req.session_id));
+                app.pending_refresh = Some(RefreshTarget::Single(req.source));
+                continue;
+            }
+
+            if event::poll(Duration::from_millis(100))?
+                && let Event::Key(key) = event::read()?
+            {
+                app.handle_key(key);
             }
         }
         Ok(())
@@ -1781,6 +2666,10 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn ctrl_key(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
     fn make_session(
         source: ProviderKind,
         id: &str,
@@ -1789,6 +2678,19 @@ mod tests {
         title: &str,
         cwd: &str,
     ) -> Session {
+        let (has_official_delete, has_local_delete, path) = match source {
+            ProviderKind::Codex => (true, false, None),
+            ProviderKind::Agy => (
+                false,
+                true,
+                Some(PathBuf::from(format!("/tmp/agy/brain/{id}"))),
+            ),
+            ProviderKind::Claude => (
+                false,
+                true,
+                Some(PathBuf::from(format!("/tmp/claude/projects/demo/{id}.jsonl"))),
+            ),
+        };
         Session {
             source,
             updated: Utc.timestamp_opt(secs, 0).single().unwrap(),
@@ -1796,16 +2698,30 @@ mod tests {
             status: "idle".to_string(),
             runtime_state: SessionRuntimeState::Idle,
             can_resume: true,
-            has_official_delete: false,
-            has_local_delete: false,
+            has_official_delete,
+            has_local_delete,
             is_current_dir: false,
             session_id: id.to_string(),
             size_bytes: size,
             size_error: None,
             title: title.to_string(),
             cwd: cwd.to_string(),
-            path: None,
+            path,
         }
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                x += crate::fs_util::display_width(sym).max(1) as u16;
+            }
+            out.push('\n');
+        }
+        out
     }
 
     struct MockProvider {
@@ -1814,7 +2730,13 @@ mod tests {
         caps: ProviderCapabilities,
         root: PathBuf,
         deleted: Arc<Mutex<Vec<String>>>,
+        delete_batches: Arc<Mutex<Vec<Vec<String>>>>,
+        archived: Arc<Mutex<Vec<String>>>,
         purge_calls: Arc<Mutex<Vec<(String, bool)>>>,
+        discover_calls: Arc<Mutex<Vec<Option<PathBuf>>>>,
+        discovered_sessions: Arc<Mutex<Vec<Session>>>,
+        preview_messages: Vec<PreviewMessage>,
+        delete_overrides: Arc<Mutex<HashMap<String, ActionResult>>>,
         data_map: HashMap<PathBuf, Vec<DataEntry>>,
     }
 
@@ -1826,7 +2748,13 @@ mod tests {
                 caps,
                 root,
                 deleted: Arc::new(Mutex::new(Vec::new())),
+                delete_batches: Arc::new(Mutex::new(Vec::new())),
+                archived: Arc::new(Mutex::new(Vec::new())),
                 purge_calls: Arc::new(Mutex::new(Vec::new())),
+                discover_calls: Arc::new(Mutex::new(Vec::new())),
+                discovered_sessions: Arc::new(Mutex::new(Vec::new())),
+                preview_messages: Vec::new(),
+                delete_overrides: Arc::new(Mutex::new(HashMap::new())),
                 data_map: HashMap::new(),
             }
         }
@@ -1847,15 +2775,40 @@ mod tests {
         }
         fn discover_sessions(
             &self,
-            _directory: Option<&Path>,
+            directory: Option<&Path>,
             _progress: &dyn Fn(String),
         ) -> DiscoveryResult {
+            self.discover_calls
+                .lock()
+                .unwrap()
+                .push(directory.map(Path::to_path_buf));
             DiscoveryResult {
-                sessions: Vec::new(),
+                sessions: self.discovered_sessions.lock().unwrap().clone(),
                 fallback_note: None,
             }
         }
+        fn delete_sessions(&self, sessions: &[Session], allow_local_delete: bool) -> Vec<ActionResult> {
+            self.delete_batches.lock().unwrap().push(
+                sessions.iter().map(|s| s.session_id.clone()).collect(),
+            );
+            sessions
+                .iter()
+                .map(|s| self.delete_session(s, allow_local_delete))
+                .collect()
+        }
         fn delete_session(&self, session: &Session, allow_local_delete: bool) -> ActionResult {
+            if let Some(override_res) = self
+                .delete_overrides
+                .lock()
+                .unwrap()
+                .get(&session.session_id)
+                .cloned()
+            {
+                if override_res.ok {
+                    self.deleted.lock().unwrap().push(session.session_id.clone());
+                }
+                return override_res;
+            }
             if !self.caps.can_delete_official && !(self.caps.can_delete_local && allow_local_delete)
             {
                 return ActionResult::err("refused");
@@ -1863,9 +2816,13 @@ mod tests {
             self.deleted.lock().unwrap().push(session.session_id.clone());
             ActionResult::ok("deleted")
         }
-        fn toggle_archive(&self, _session: &Session) -> ActionResult {
+        fn toggle_archive(&self, session: &Session) -> ActionResult {
+            if !self.caps.can_archive || session.runtime_state == SessionRuntimeState::Running {
+                return ActionResult::err("refused");
+            }
+            self.archived.lock().unwrap().push(session.session_id.clone());
             ActionResult {
-                ok: self.caps.can_archive,
+                ok: true,
                 detail: "toggled".to_string(),
                 updated_session: None,
             }
@@ -1876,6 +2833,9 @@ mod tests {
                 "resume".to_string(),
                 session.session_id.clone(),
             ])
+        }
+        fn session_preview(&self, _session: &Session, max_messages: usize) -> Vec<PreviewMessage> {
+            self.preview_messages.iter().take(max_messages).cloned().collect()
         }
         fn list_data_entries(&self, directory: &Path) -> io::Result<Vec<DataEntry>> {
             Ok(self.data_map.get(directory).cloned().unwrap_or_default())
@@ -1935,7 +2895,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tui_source_filter_cycles_and_sort_keys_1_to_6() {
+    fn test_tui_smart_sort_default_and_sort_keys_0_to_7() {
         let providers: Vec<Box<dyn Provider>> = vec![
             Box::new(MockProvider::new(
                 ProviderKind::Codex,
@@ -1958,7 +2918,10 @@ mod tests {
             make_session(ProviderKind::Agy, "a1", 200, Some(200), "beta", "/b"),
             make_session(ProviderKind::Claude, "cl1", 100, Some(300), "gamma", "/c"),
         ];
-        let mut app = TuiApp::new(providers, sessions, false);
+        let mut app = TuiApp::new(providers, sessions, false, None, None, String::new());
+
+        assert_eq!(app.session_sort, SortKey::Smart);
+        assert!(app.session_desc);
 
         assert_eq!(app.source_filter, None);
         app.handle_key(key(KeyCode::Char('s')));
@@ -1972,11 +2935,13 @@ mod tests {
 
         let expected = [
             ('1', SortKey::Status),
-            ('2', SortKey::Size),
-            ('3', SortKey::Updated),
-            ('4', SortKey::Title),
-            ('5', SortKey::Cwd),
-            ('6', SortKey::Source),
+            ('2', SortKey::Delete),
+            ('3', SortKey::Size),
+            ('4', SortKey::Updated),
+            ('5', SortKey::Title),
+            ('6', SortKey::Cwd),
+            ('7', SortKey::Source),
+            ('0', SortKey::Smart),
         ];
         for (ch, sort_key) in expected {
             app.handle_key(key(KeyCode::Char(ch)));
@@ -2000,6 +2965,653 @@ mod tests {
     }
 
     #[test]
+    fn test_tui_quick_filter_cycle_and_two_step_esc() {
+        let providers: Vec<Box<dyn Provider>> = vec![
+            Box::new(MockProvider::new(
+                ProviderKind::Codex,
+                codex_caps(),
+                PathBuf::from("/tmp/codex"),
+            )),
+            Box::new(MockProvider::new(
+                ProviderKind::Agy,
+                agy_caps(),
+                PathBuf::from("/tmp/agy"),
+            )),
+        ];
+        let mut s_cur = make_session(ProviderKind::Codex, "c-cur", 400, Some(10), "cur", "/cur");
+        s_cur.is_current_dir = true;
+
+        let mut s_run = make_session(ProviderKind::Codex, "c-run", 300, Some(10), "run", "/other");
+        s_run.runtime_state = SessionRuntimeState::Running;
+        s_run.status = "active".to_string();
+
+        let s_del = make_session(ProviderKind::Codex, "c-del", 200, Some(10), "del", "/other");
+        let s_unavail = make_session(ProviderKind::Agy, "a-needs", 100, Some(10), "agy", "/other");
+
+        let mut app = TuiApp::new(
+            providers,
+            vec![s_cur, s_run, s_del, s_unavail],
+            false,
+            None,
+            None,
+            String::new(),
+        );
+
+        assert_eq!(app.quick_filter, QuickFilter::All);
+        assert_eq!(app.visible_sessions().len(), 4);
+
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.quick_filter, QuickFilter::CurrentDir);
+        let ids: Vec<_> = app
+            .visible_sessions()
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        assert_eq!(ids, vec!["c-cur"]);
+
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.quick_filter, QuickFilter::Deletable);
+        let ids: Vec<_> = app
+            .visible_sessions()
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        assert_eq!(ids, vec!["c-cur", "c-del"]);
+
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.quick_filter, QuickFilter::Running);
+        let ids: Vec<_> = app
+            .visible_sessions()
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        assert_eq!(ids, vec!["c-run"]);
+
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.quick_filter, QuickFilter::All);
+        assert_eq!(app.visible_sessions().len(), 4);
+
+        // Apply source_filter, quick_filter, and search query; advance cursor/offset
+        app.handle_key(key(KeyCode::Char('s'))); // Codex
+        app.handle_key(key(KeyCode::Char('f'))); // CurrentDir
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Enter));
+        app.session_selected = 1;
+        app.session_offset = 1;
+
+        // First Esc: clears search_query ONLY
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.session_query.is_empty());
+        assert_eq!(app.quick_filter, QuickFilter::CurrentDir);
+        assert_eq!(app.source_filter, Some(ProviderKind::Codex));
+        assert_eq!(app.session_selected, 0);
+        assert_eq!(app.session_offset, 0);
+
+        // Move selection again then second Esc: resets quick_filter + source_filter + selection + offset
+        app.session_selected = 2;
+        app.session_offset = 1;
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.quick_filter, QuickFilter::All);
+        assert_eq!(app.source_filter, None);
+        assert_eq!(app.session_selected, 0);
+        assert_eq!(app.session_offset, 0);
+        assert_eq!(app.visible_sessions().len(), 4);
+    }
+
+    #[test]
+    fn test_tui_session_detail_d_deletes_only_viewed_session_and_r_resumes() {
+        let mut codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
+        codex.preview_messages = vec![
+            PreviewMessage {
+                role: "用户".to_string(),
+                text: "First prompt".to_string(),
+            },
+            PreviewMessage {
+                role: "助手".to_string(),
+                text: "Final reply".to_string(),
+            },
+        ];
+
+        let s_a = make_session(ProviderKind::Codex, "A", 300, Some(100), "Session A", "/a");
+        let s_b = make_session(ProviderKind::Codex, "B", 200, Some(100), "Session B", "/b");
+        let s_c = make_session(ProviderKind::Codex, "C", 100, Some(100), "Session C", "/c");
+
+        let mut app = TuiApp::new(
+            vec![Box::new(codex)],
+            vec![s_a, s_b, s_c],
+            false,
+            None,
+            None,
+            String::new(),
+        );
+
+        // Mark A and B
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.marked.len(), 2);
+
+        // Move cursor to unmarked C and open SessionDetail
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Enter));
+        match &app.overlay {
+            Some(Overlay::SessionDetail { session, preview }) => {
+                assert_eq!(session.session_id, "C");
+                assert_eq!(preview.len(), 2);
+            }
+            other => panic!("expected SessionDetail, got {other:?}"),
+        }
+
+        // Press 'd' inside detail -> closes overlay and targets ONLY [C]
+        app.handle_key(key(KeyCode::Char('d')));
+        match &app.overlay {
+            Some(Overlay::ConfirmDeleteOfficial { targets, .. }) => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].session_id, "C");
+            }
+            other => panic!("expected ConfirmDeleteOfficial for C only, got {other:?}"),
+        }
+
+        // Cancel confirm, re-open detail on C, press 'r' -> closes overlay and sets pending_resume for C
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(app.overlay.is_none());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.overlay, Some(Overlay::SessionDetail { .. })));
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.overlay.is_none());
+        let req = app.pending_resume.take().expect("pending_resume should be set");
+        assert_eq!(req.source, ProviderKind::Codex);
+        assert_eq!(req.session_id, "C");
+        assert_eq!(req.command, vec!["codex", "resume", "C"]);
+
+        // build_resume_request checks can_resume and is_safe_session_id
+        let mut orphan = make_session(ProviderKind::Agy, "orphan-1", 50, Some(10), "orphan", "/o");
+        orphan.can_resume = false;
+        assert!(app.build_resume_request(&orphan).is_err());
+
+        let unsafe_sess = make_session(ProviderKind::Codex, "--bad", 50, Some(10), "bad", "/b");
+        assert!(app.build_resume_request(&unsafe_sess).is_err());
+    }
+
+    #[test]
+    fn test_tui_confirm_delete_strict_for_unknown_local_and_hidden_marks() {
+        use ratatui::backend::TestBackend;
+
+        // 1) Official Unknown session -> ConfirmDeleteStrict with unknown_count=1, local_targets empty, ignores A, no "本地删除" in title
+        let codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
+        let codex_deleted = Arc::clone(&codex.deleted);
+        let mut s_unknown_official =
+            make_session(ProviderKind::Codex, "cx-unk", 200, Some(100), "unknown codex", "/proj-a");
+        s_unknown_official.runtime_state = SessionRuntimeState::Unknown;
+        s_unknown_official.status = "notLoaded".to_string();
+
+        let mut app = TuiApp::new(
+            vec![Box::new(codex)],
+            vec![s_unknown_official],
+            false,
+            None,
+            None,
+            String::new(),
+        );
+        app.delete_confirm_all = true;
+        app.handle_key(key(KeyCode::Char('d')));
+        match &app.overlay {
+            Some(Overlay::ConfirmDeleteStrict {
+                official_targets,
+                local_targets,
+                unknown_count,
+                hidden_count,
+                ..
+            }) => {
+                assert_eq!(official_targets.len(), 1);
+                assert!(local_targets.is_empty());
+                assert_eq!(*unknown_count, 1);
+                assert_eq!(*hidden_count, 0);
+            }
+            other => panic!("expected ConfirmDeleteStrict, got {other:?}"),
+        }
+        // Pressing 'A' must be ignored
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteStrict { .. })));
+        assert!(codex_deleted.lock().unwrap().is_empty());
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(!rendered.contains("确认本地删除"), "must not show false local delete title: {rendered}");
+        assert!(rendered.contains("未知"), "rendered={rendered}");
+        assert!(rendered.contains("cx-unk") || rendered.contains("unknown codex"), "rendered={rendered}");
+
+        // 2) Claude Unknown local session -> BOTH local_targets.len() == 1 AND unknown_count == 1
+        let claude = MockProvider::new(ProviderKind::Claude, claude_caps(), PathBuf::from("/tmp/cl"));
+        let mut s_claude_unk =
+            make_session(ProviderKind::Claude, "cl-unk", 200, Some(100), "claude unk", "/proj-a");
+        s_claude_unk.runtime_state = SessionRuntimeState::Unknown;
+        s_claude_unk.status = "unknown".to_string();
+
+        let mut app2 = TuiApp::new(
+            vec![Box::new(claude)],
+            vec![s_claude_unk],
+            true,
+            None,
+            None,
+            String::new(),
+        );
+        app2.delete_confirm_all = true;
+        app2.handle_key(key(KeyCode::Char('d')));
+        match &app2.overlay {
+            Some(Overlay::ConfirmDeleteStrict {
+                official_targets,
+                local_targets,
+                unknown_count,
+                hidden_count,
+                ..
+            }) => {
+                assert!(official_targets.is_empty());
+                assert_eq!(local_targets.len(), 1);
+                assert_eq!(*unknown_count, 1);
+                assert_eq!(*hidden_count, 0);
+            }
+            other => panic!("expected ConfirmDeleteStrict, got {other:?}"),
+        }
+        terminal.draw(|frame| app2.render(frame)).unwrap();
+        let rendered2 = buffer_text(terminal.backend().buffer());
+        assert!(rendered2.contains("本地文件/目录删除"), "rendered2={rendered2}");
+        assert!(rendered2.contains("运行状态未知"), "rendered2={rendered2}");
+
+        // 3) Marking Idle Codex sessions in Project A, searching Project B, pressing d -> ConfirmDeleteStrict with hidden_count > 0, ignores A
+        let codex3 = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c3"));
+        let codex3_deleted = Arc::clone(&codex3.deleted);
+        let s_a1 = make_session(ProviderKind::Codex, "a1", 300, Some(50), "task in A1", "/proj-a");
+        let s_a2 = make_session(ProviderKind::Codex, "a2", 250, Some(50), "task in A2", "/proj-a");
+        let s_b1 = make_session(ProviderKind::Codex, "b1", 100, Some(50), "task in B", "/proj-b");
+        let mut app3 = TuiApp::new(
+            vec![Box::new(codex3)],
+            vec![s_a1, s_a2, s_b1],
+            false,
+            None,
+            None,
+            String::new(),
+        );
+        app3.delete_confirm_all = true;
+        // Mark a1 and a2
+        app3.handle_key(key(KeyCode::Char(' ')));
+        app3.handle_key(key(KeyCode::Char('j')));
+        app3.handle_key(key(KeyCode::Char(' ')));
+        // Search Project B so a1 and a2 are hidden
+        app3.handle_key(key(KeyCode::Char('/')));
+        for ch in "proj-b".chars() {
+            app3.handle_key(key(KeyCode::Char(ch)));
+        }
+        app3.handle_key(key(KeyCode::Enter));
+        assert_eq!(app3.visible_sessions().len(), 1);
+
+        // Context bar must show hidden marked count
+        terminal.draw(|frame| app3.render(frame)).unwrap();
+        let ctx_rendered = buffer_text(terminal.backend().buffer());
+        assert!(ctx_rendered.contains("已选:2(含隐藏:2)"), "ctx_rendered={ctx_rendered}");
+
+        // Press 'd' -> ConfirmDeleteStrict with hidden_count = 2 and ignores 'A'
+        app3.handle_key(key(KeyCode::Char('d')));
+        match &app3.overlay {
+            Some(Overlay::ConfirmDeleteStrict {
+                official_targets,
+                local_targets,
+                unknown_count,
+                hidden_count,
+                ..
+            }) => {
+                assert_eq!(official_targets.len(), 2);
+                assert!(local_targets.is_empty());
+                assert_eq!(*unknown_count, 0);
+                assert_eq!(*hidden_count, 2);
+            }
+            other => panic!("expected ConfirmDeleteStrict with hidden_count, got {other:?}"),
+        }
+        app3.handle_key(key(KeyCode::Char('A')));
+        assert!(matches!(app3.overlay, Some(Overlay::ConfirmDeleteStrict { .. })));
+        assert!(codex3_deleted.lock().unwrap().is_empty());
+
+        terminal.draw(|frame| app3.render(frame)).unwrap();
+        let rendered3 = buffer_text(terminal.backend().buffer());
+        assert!(rendered3.contains("隐藏"), "rendered3={rendered3}");
+        assert!(rendered3.contains("task in A1"), "rendered3={rendered3}");
+    }
+
+    #[test]
+    fn test_tui_agy_delete_orphan_transition_and_archive_running_guard() {
+        // 1) AGY delete -> ActionResult.updated_session = Some(orphan)
+        let agy = MockProvider::new(
+            ProviderKind::Agy,
+            ProviderCapabilities {
+                can_archive: false,
+                can_delete_official: true,
+                can_delete_local: true,
+                can_resume: true,
+                can_purge_project: false,
+            },
+            PathBuf::from("/tmp/agy"),
+        );
+        let mut s_agy = make_session(ProviderKind::Agy, "agy-1", 200, Some(4096), "agy task", "/cur");
+        s_agy.has_official_delete = true;
+        s_agy.has_local_delete = false;
+        s_agy.is_current_dir = true;
+        s_agy.path = Some(PathBuf::from("/tmp/agy/conversations/agy-1.pb"));
+
+        let mut orphan = s_agy.clone();
+        orphan.state = "orphan".to_string();
+        orphan.status = "orphan".to_string();
+        orphan.runtime_state = SessionRuntimeState::Orphan;
+        orphan.can_resume = false;
+        orphan.has_official_delete = false;
+        orphan.has_local_delete = true;
+        orphan.size_bytes = Some(2048);
+        orphan.path = Some(PathBuf::from("/tmp/agy/brain/agy-1"));
+
+        agy.delete_overrides.lock().unwrap().insert(
+            "agy-1".to_string(),
+            ActionResult::ok_updated("cleaned .pb, brain remains", orphan),
+        );
+
+        // 2) Codex running / idle / archived for archive tests
+        let codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/codex"));
+        let codex_archived = Arc::clone(&codex.archived);
+        let mut s_running =
+            make_session(ProviderKind::Codex, "cx-run", 300, Some(100), "running", "/other");
+        s_running.runtime_state = SessionRuntimeState::Running;
+        s_running.status = "active".to_string();
+
+        let s_idle = make_session(ProviderKind::Codex, "cx-idle", 250, Some(100), "idle", "/other");
+
+        let mut s_arch =
+            make_session(ProviderKind::Codex, "cx-arch", 200, Some(100), "arch", "/other");
+        s_arch.state = "archived".to_string();
+        s_arch.status = "archived".to_string();
+        s_arch.runtime_state = SessionRuntimeState::Archived;
+
+        let mut app = TuiApp::new(
+            vec![Box::new(agy), Box::new(codex)],
+            vec![s_agy, s_running, s_idle, s_arch],
+            false,
+            None,
+            None,
+            String::new(),
+        );
+
+        // Delete agy-1 (which is first because is_current_dir = true)
+        app.handle_key(key(KeyCode::Char(' '))); // mark agy-1
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteOfficial { .. })));
+        app.handle_key(key(KeyCode::Char('y')));
+
+        assert!(!app.marked.contains(&(ProviderKind::Agy, "agy-1".to_string())));
+        let agy_after = app
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "agy-1")
+            .expect("orphan session should remain in-place");
+        assert_eq!(agy_after.runtime_state, SessionRuntimeState::Orphan);
+        assert_eq!(agy_after.state, "orphan");
+        assert!(agy_after.is_current_dir);
+        let msg = app.status_message.as_deref().unwrap_or("");
+        assert!(msg.contains("orphan") || msg.contains("孤儿"), "status={msg}");
+
+        // Mark all 3 Codex sessions and press 'a':
+        // visible order (Smart): agy-1 (cur), cx-run (300), cx-idle (250), cx-arch (200)
+        app.session_selected = 1;
+        app.handle_key(key(KeyCode::Char(' '))); // cx-run
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char(' '))); // cx-idle
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char(' '))); // cx-arch
+        app.handle_key(key(KeyCode::Char('a')));
+
+        assert_eq!(
+            codex_archived.lock().unwrap().as_slice(),
+            &["cx-idle", "cx-arch"]
+        );
+        let run_after = app.sessions.iter().find(|s| s.session_id == "cx-run").unwrap();
+        assert_eq!(run_after.runtime_state, SessionRuntimeState::Running);
+        let idle_after = app.sessions.iter().find(|s| s.session_id == "cx-idle").unwrap();
+        assert_eq!(idle_after.state, "archived");
+        assert_eq!(idle_after.runtime_state, SessionRuntimeState::Archived);
+        let arch_after = app.sessions.iter().find(|s| s.session_id == "cx-arch").unwrap();
+        assert_eq!(arch_after.state, "active");
+        assert_ne!(arch_after.runtime_state, SessionRuntimeState::Archived);
+        let arch_msg = app.status_message.as_deref().unwrap_or("");
+        assert!(arch_msg.contains("运行") && arch_msg.contains("1"), "status={arch_msg}");
+    }
+
+    #[test]
+    fn test_tui_execute_deletes_groups_by_provider_preserving_order() {
+        let codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
+        let agy = MockProvider::new(
+            ProviderKind::Agy,
+            ProviderCapabilities {
+                can_archive: false,
+                can_delete_official: true,
+                can_delete_local: true,
+                can_resume: true,
+                can_purge_project: false,
+            },
+            PathBuf::from("/tmp/a"),
+        );
+        let codex_batches = Arc::clone(&codex.delete_batches);
+        let agy_batches = Arc::clone(&agy.delete_batches);
+
+        let s1 = make_session(ProviderKind::Codex, "c1", 400, Some(10), "c1", "/a");
+        let mut s2 = make_session(ProviderKind::Agy, "a1", 300, Some(10), "a1", "/a");
+        s2.has_official_delete = true;
+        s2.has_local_delete = false;
+        let s3 = make_session(ProviderKind::Codex, "c2", 200, Some(10), "c2", "/a");
+
+        let mut app = TuiApp::new(
+            vec![Box::new(codex), Box::new(agy)],
+            vec![s1, s2, s3],
+            false,
+            None,
+            None,
+            String::new(),
+        );
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('y')));
+
+        assert_eq!(
+            codex_batches.lock().unwrap().as_slice(),
+            &[vec!["c1".to_string(), "c2".to_string()]]
+        );
+        assert_eq!(
+            agy_batches.lock().unwrap().as_slice(),
+            &[vec!["a1".to_string()]]
+        );
+        assert!(app.sessions.is_empty());
+    }
+
+    #[test]
+    fn test_tui_ctrl_r_refresh_purity_and_directory_filter_retention() {
+        let tmp = TempDir::new().unwrap();
+        let dir_filter = tmp.path().join("filter-dir");
+        let launch_cwd = tmp.path().join("launch-cwd");
+        fs::create_dir_all(&dir_filter).unwrap();
+        fs::create_dir_all(&launch_cwd).unwrap();
+
+        let dir_filter_str = dir_filter.to_string_lossy().into_owned();
+        let launch_cwd_str = launch_cwd.to_string_lossy().into_owned();
+
+        let codex = MockProvider::new(ProviderKind::Codex, codex_caps(), tmp.path().join("codex"));
+        let agy = MockProvider::new(ProviderKind::Agy, agy_caps(), tmp.path().join("agy"));
+        let codex_discover_calls = Arc::clone(&codex.discover_calls);
+        let agy_discover_calls = Arc::clone(&agy.discover_calls);
+        let codex_discovered = Arc::clone(&codex.discovered_sessions);
+        let agy_discovered = Arc::clone(&agy.discovered_sessions);
+
+        let initial = vec![
+            make_session(ProviderKind::Codex, "c-old", 300, Some(10), "old", &dir_filter_str),
+            make_session(ProviderKind::Codex, "c-track", 100, Some(10), "track", &launch_cwd_str),
+            make_session(ProviderKind::Agy, "a-keep", 200, Some(10), "agy", &dir_filter_str),
+        ];
+
+        let mut app = TuiApp::new(
+            vec![Box::new(codex), Box::new(agy)],
+            initial,
+            false,
+            Some(dir_filter.clone()),
+            Some(launch_cwd.clone()),
+            String::new(),
+        );
+
+        // Ctrl+R in Sessions sets pending_refresh without triggering resume
+        app.handle_key(ctrl_key('r'));
+        assert_eq!(app.pending_refresh, Some(RefreshTarget::All));
+        assert!(app.pending_resume.is_none());
+        app.pending_refresh = None;
+
+        // Ctrl+R while search_active does NOT type 'r' into search_input
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(app.search_active);
+        app.handle_key(ctrl_key('r'));
+        assert!(app.search_input.is_empty());
+        app.handle_key(key(KeyCode::Esc));
+
+        // Seed stale + valid marked keys, data_advice_cache, and cursor on "c-track"
+        app.marked.insert((ProviderKind::Codex, "stale-id".to_string()));
+        app.marked.insert((ProviderKind::Codex, "c-track".to_string()));
+        app.data_advice_cache.insert(0, vec!["cached".to_string()]);
+        let track_pos = app
+            .visible_sessions()
+            .iter()
+            .position(|s| s.session_id == "c-track")
+            .unwrap();
+        app.session_selected = track_pos;
+
+        // Refresh returns c-track with newer timestamp and different order; c-old disappears
+        *codex_discovered.lock().unwrap() = vec![
+            make_session(ProviderKind::Codex, "c-new", 500, Some(10), "new", &dir_filter_str),
+            make_session(ProviderKind::Codex, "c-track", 600, Some(10), "track", &launch_cwd_str),
+        ];
+        *agy_discovered.lock().unwrap() = vec![make_session(
+            ProviderKind::Agy,
+            "a-keep",
+            200,
+            Some(10),
+            "agy",
+            &dir_filter_str,
+        )];
+
+        app.execute_refresh(RefreshTarget::All);
+
+        assert_eq!(
+            codex_discover_calls.lock().unwrap().as_slice(),
+            &[Some(dir_filter.clone())]
+        );
+        assert_eq!(
+            agy_discover_calls.lock().unwrap().as_slice(),
+            &[Some(dir_filter.clone())]
+        );
+        assert!(app.data_advice_cache.is_empty());
+        assert!(!app.marked.contains(&(ProviderKind::Codex, "stale-id".to_string())));
+        assert!(app.marked.contains(&(ProviderKind::Codex, "c-track".to_string())));
+
+        let track_refreshed = app
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "c-track")
+            .unwrap();
+        assert!(track_refreshed.is_current_dir);
+
+        let visible_after = app.visible_sessions();
+        assert_eq!(visible_after[app.session_selected].session_id, "c-track");
+
+        // Single provider refresh only replaces that provider
+        *codex_discovered.lock().unwrap() = vec![make_session(
+            ProviderKind::Codex,
+            "c-single",
+            700,
+            Some(10),
+            "single",
+            &launch_cwd_str,
+        )];
+        app.execute_refresh(RefreshTarget::Single(ProviderKind::Codex));
+        assert!(app.sessions.iter().any(|s| s.session_id == "a-keep"));
+        assert!(app.sessions.iter().any(|s| s.session_id == "c-single"));
+        assert!(!app.sessions.iter().any(|s| s.session_id == "c-new"));
+    }
+
+    #[test]
+    fn test_tui_render_80x24_layout_and_detail_footer() {
+        use ratatui::backend::TestBackend;
+
+        let mut codex = MockProvider::new(
+            ProviderKind::Codex,
+            codex_caps(),
+            PathBuf::from("/tmp/codex"),
+        );
+        codex.preview_messages = vec![
+            PreviewMessage {
+                role: "用户".to_string(),
+                text: "这是一条较长的用户消息用于测试 80x24 详情弹窗渲染是否完整".to_string(),
+            },
+            PreviewMessage {
+                role: "助手".to_string(),
+                text: "这是助手的回复内容，用于验证底部操作栏不会在 80x24 终端下被裁切".to_string(),
+            },
+        ];
+
+        let mut cur = make_session(
+            ProviderKind::Codex,
+            "cur-1",
+            400,
+            Some(4096),
+            "Current dir task",
+            "/tmp/workspace/codu",
+        );
+        cur.is_current_dir = true;
+        let other = make_session(
+            ProviderKind::Codex,
+            "other-1",
+            300,
+            Some(1024),
+            "Other task",
+            "/tmp/workspace/other",
+        );
+
+        let mut app = TuiApp::new(
+            vec![Box::new(codex)],
+            vec![cur, other],
+            false,
+            None,
+            None,
+            String::new(),
+        );
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+
+        let main_rendered = buffer_text(terminal.backend().buffer());
+        assert!(main_rendered.contains("STATUS"), "main={main_rendered}");
+        assert!(main_rendered.contains("DEL"), "main={main_rendered}");
+        assert!(main_rendered.contains("CWD"), "main={main_rendered}");
+        assert!(main_rendered.contains("@ Current"), "main={main_rendered}");
+
+        // Open SessionDetail on 80x24 and verify footer is not clipped
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.overlay, Some(Overlay::SessionDetail { .. })));
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let detail_rendered = buffer_text(terminal.backend().buffer());
+        assert!(detail_rendered.contains("r 恢复"), "detail={detail_rendered}");
+        assert!(detail_rendered.contains("d 删除"), "detail={detail_rendered}");
+        assert!(detail_rendered.contains("Esc"), "detail={detail_rendered}");
+    }
+
+    #[test]
     fn test_tui_mixed_delete_without_local_delete_only_deletes_codex() {
         let codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
         let agy = MockProvider::new(ProviderKind::Agy, agy_caps(), PathBuf::from("/tmp/a"));
@@ -2010,7 +3622,14 @@ mod tests {
             make_session(ProviderKind::Codex, "c1", 200, Some(100), "codex-1", "/a"),
             make_session(ProviderKind::Agy, "a1", 100, Some(200), "agy-1", "/b"),
         ];
-        let mut app = TuiApp::new(vec![Box::new(codex), Box::new(agy)], sessions, false);
+        let mut app = TuiApp::new(
+            vec![Box::new(codex), Box::new(agy)],
+            sessions,
+            false,
+            None,
+            None,
+            String::new(),
+        );
 
         // Mark both sessions
         app.handle_key(key(KeyCode::Char(' ')));
@@ -2018,17 +3637,21 @@ mod tests {
         app.handle_key(key(KeyCode::Char(' ')));
         assert_eq!(app.marked.len(), 2);
 
-        // Press d -> official confirm with 1 target and 1 skipped
+        // Press d -> official confirm with 1 target and 1 skipped_needs_local
         app.handle_key(key(KeyCode::Char('d')));
         match &app.overlay {
             Some(Overlay::ConfirmDeleteOfficial {
                 targets,
-                skipped_unsupported,
+                skipped_running,
+                skipped_needs_local,
+                skipped_unavailable,
                 ..
             }) => {
                 assert_eq!(targets.len(), 1);
                 assert_eq!(targets[0].session_id, "c1");
-                assert_eq!(*skipped_unsupported, 1);
+                assert_eq!(*skipped_running, 0);
+                assert_eq!(*skipped_needs_local, 1);
+                assert_eq!(*skipped_unavailable, 0);
             }
             other => panic!("expected ConfirmDeleteOfficial, got {other:?}"),
         }
@@ -2055,7 +3678,14 @@ mod tests {
             make_session(ProviderKind::Codex, "c1", 200, Some(100), "codex-1", "/a"),
             make_session(ProviderKind::Agy, "a1", 100, Some(200), "agy-1", "/b"),
         ];
-        let mut app = TuiApp::new(vec![Box::new(codex), Box::new(agy)], sessions, true);
+        let mut app = TuiApp::new(
+            vec![Box::new(codex), Box::new(agy)],
+            sessions,
+            true,
+            None,
+            None,
+            String::new(),
+        );
 
         // First delete codex session with 'A' (sets delete_confirm_all = true)
         app.handle_key(key(KeyCode::Char('d')));
@@ -2064,13 +3694,13 @@ mod tests {
         assert!(app.delete_confirm_all);
         assert_eq!(codex_deleted.lock().unwrap().as_slice(), &["c1"]);
 
-        // Now press 'd' on the remaining agy session -> MUST open ConfirmDeleteLocal
+        // Now press 'd' on the remaining agy session -> MUST open ConfirmDeleteStrict
         app.handle_key(key(KeyCode::Char('d')));
-        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteLocal { .. })));
+        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteStrict { .. })));
 
         // Pressing 'A' MUST NOT confirm or close modal
         app.handle_key(key(KeyCode::Char('A')));
-        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteLocal { .. })));
+        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteStrict { .. })));
         assert!(agy_deleted.lock().unwrap().is_empty());
 
         // Pressing explicit 'y' confirms and deletes agy session
@@ -2159,7 +3789,14 @@ mod tests {
             ),
         ];
 
-        let mut app = TuiApp::new(vec![Box::new(codex), Box::new(claude)], sessions, false);
+        let mut app = TuiApp::new(
+            vec![Box::new(codex), Box::new(claude)],
+            sessions,
+            false,
+            None,
+            None,
+            String::new(),
+        );
         app.marked.insert((ProviderKind::Claude, "cl-match".to_string()));
         app.marked.insert((ProviderKind::Claude, "cl-other".to_string()));
 
@@ -2201,13 +3838,40 @@ mod tests {
         assert!(app.overlay.is_none());
         assert_eq!(
             purge_calls.lock().unwrap().as_slice(),
-            &[(proj_str.clone(), true), (proj_str, false)]
+            &[(proj_str.clone(), true), (proj_str.clone(), false)]
         );
 
         let remaining_ids: Vec<&str> = app.sessions.iter().map(|s| s.session_id.as_str()).collect();
         assert_eq!(remaining_ids, vec!["cl-other", "cx-same-cwd"]);
         assert!(!app.marked.contains(&(ProviderKind::Claude, "cl-match".to_string())));
         assert!(app.marked.contains(&(ProviderKind::Claude, "cl-other".to_string())));
+
+        // Verify Running Claude session blocks purge before calling purge_project
+        let mut running_claude = make_session(
+            ProviderKind::Claude,
+            "cl-running",
+            400,
+            Some(100),
+            "running claude",
+            &proj_str,
+        );
+        running_claude.runtime_state = SessionRuntimeState::Running;
+        app.sessions.push(running_claude);
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.overlay.is_none());
+        let block_msg = app.status_message.as_deref().unwrap_or("");
+        assert!(block_msg.contains("运行") && block_msg.contains("purge"), "msg={block_msg}");
+        assert_eq!(purge_calls.lock().unwrap().len(), 2);
+
+        // Verify Data -> "会话" resets quick_filter and clears session_query
+        app.quick_filter = QuickFilter::Running;
+        app.session_query = "stale-query".to_string();
+        app.navigate_data_parent();
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.view, ActiveView::Sessions);
+        assert_eq!(app.quick_filter, QuickFilter::All);
+        assert!(app.session_query.is_empty());
+        assert_eq!(app.source_filter, Some(ProviderKind::Claude));
     }
 
     #[test]
@@ -2246,17 +3910,24 @@ mod tests {
             providers,
             vec![missing_session.clone(), existing_session.clone()],
             false,
+            None,
+            None,
+            String::new(),
         );
 
         let req_missing = app
             .build_resume_request(&missing_session)
             .expect("resume request should succeed even when cwd is missing");
+        assert_eq!(req_missing.source, ProviderKind::Codex);
+        assert_eq!(req_missing.session_id, "s-missing");
         assert_eq!(req_missing.command, vec!["codex", "resume", "s-missing"]);
         assert_eq!(req_missing.cwd, None);
 
         let req_existing = app
             .build_resume_request(&existing_session)
             .expect("resume request should succeed for existing cwd");
+        assert_eq!(req_existing.source, ProviderKind::Codex);
+        assert_eq!(req_existing.session_id, "s-existing");
         assert_eq!(req_existing.command, vec!["codex", "resume", "s-existing"]);
         assert_eq!(req_existing.cwd, Some(PathBuf::from(&existing_str)));
     }
@@ -2285,21 +3956,7 @@ mod tests {
             "render-test",
             "/tmp/project",
         )];
-        let mut app = TuiApp::new(providers, sessions, true);
-
-        let buffer_text = |buf: &ratatui::buffer::Buffer| -> String {
-            let mut out = String::new();
-            for y in 0..buf.area.height {
-                let mut x = 0;
-                while x < buf.area.width {
-                    let sym = buf[(x, y)].symbol();
-                    out.push_str(sym);
-                    x += crate::fs_util::display_width(sym).max(1) as u16;
-                }
-                out.push('\n');
-            }
-            out
-        };
+        let mut app = TuiApp::new(providers, sessions, true, None, None, String::new());
 
         let backend = TestBackend::new(100, 20);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2361,7 +4018,7 @@ mod tests {
             }],
         );
 
-        let mut app = TuiApp::new(vec![Box::new(provider)], Vec::new(), false);
+        let mut app = TuiApp::new(vec![Box::new(provider)], Vec::new(), false, None, None, String::new());
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.data_dir.as_deref(), Some(root.as_path()));
 
@@ -2413,10 +4070,11 @@ mod tests {
         );
         session.path = Some(PathBuf::from("/tmp/codex/sessions/2026/rollout-1.jsonl"));
 
-        let mut app = TuiApp::new(providers, vec![session], false);
+        let mut app = TuiApp::new(providers, vec![session], false, None, None, String::new());
         app.handle_key(key(KeyCode::Char('a')));
 
         assert_eq!(app.sessions[0].state, "archived");
+        assert_eq!(app.sessions[0].runtime_state, SessionRuntimeState::Archived);
         assert_eq!(app.sessions[0].path, None);
         assert_eq!(app.sessions[0].size_bytes, None);
         assert_eq!(

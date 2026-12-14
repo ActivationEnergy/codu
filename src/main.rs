@@ -75,7 +75,14 @@ fn run() -> io::Result<()> {
         let mut out = io::stdout().lock();
         write_tsv(&mut out, &sessions)?;
     } else {
-        run_tui(providers, sessions, cli.allow_local_delete)?;
+        run_tui(
+            providers,
+            sessions,
+            cli.allow_local_delete,
+            cli.directory.clone(),
+            None,
+            String::new(),
+        )?;
     }
 
     Ok(())
