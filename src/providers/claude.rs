@@ -1,24 +1,31 @@
 use crate::fs_util::{
-    canonical_directory, data_size, human_size, normalize_text, operation_timeout, parse_timestamp,
+    canonical_directory, data_size, for_each_bounded_line, human_size, is_safe_session_id,
+    normalize_text, operation_timeout, parse_timestamp, read_bounded_preview_lines,
+    strip_ansi_csi,
 };
 use crate::models::{
-    ActionResult, DataEntry, DiscoveryResult, ProviderCapabilities, ProviderKind, Session,
-    SessionRuntimeState,
+    ActionResult, DataEntry, DiscoveryResult, PreviewMessage, ProviderCapabilities, ProviderKind,
+    Session, SessionRuntimeState,
 };
-use crate::providers::{Provider, resolve_binary, resolve_home_root};
+use crate::providers::{
+    Provider, REPROBE_TTL, collect_preview_messages, probe_timeout, reprobe_timeout,
+    resolve_binary, resolve_home_root, run_noninteractive_command,
+};
+#[cfg(test)]
+use crate::providers::default_home_root;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+#[cfg(test)]
+use std::ffi::OsStr;
+use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_TITLE: &str = "（无名称或简介）";
 const REFUSE_DEFAULT_DELETE: &str =
     "Claude Code 暂无官方单会话删除接口；可在数据视图使用项目级 purge，或加 --allow-local-delete";
+const JSONL_SCAN_MAX_LINE_BYTES: usize = 512 * 1024;
 
 const DATA_DESCRIPTIONS: &[(&str, (&str, &str))] = &[
     (
@@ -109,7 +116,7 @@ fn is_non_symlink_jsonl(path: &Path) -> bool {
         && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
 }
 
-fn extract_user_message_text(item: &Map<String, Value>) -> Option<String> {
+fn extract_claude_message_text(item: &Map<String, Value>) -> Option<String> {
     if item.get("isMeta").and_then(Value::as_bool) == Some(true) {
         return None;
     }
@@ -139,27 +146,32 @@ fn extract_user_message_text(item: &Map<String, Value>) -> Option<String> {
     }
 }
 
-fn parse_claude_jsonl(path: &Path) -> ClaudeJsonlInfo {
-    let Ok(file) = File::open(path) else {
-        return ClaudeJsonlInfo::default();
+fn parse_claude_preview_line(raw: &[u8]) -> Option<PreviewMessage> {
+    let Value::Object(item) = serde_json::from_slice::<Value>(raw).ok()? else {
+        return None;
     };
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
+    let role = match item.get("type").and_then(Value::as_str)? {
+        "user" => "用户",
+        "assistant" => "助手",
+        _ => return None,
+    };
+    let text = extract_claude_message_text(&item)?;
+    Some(PreviewMessage {
+        role: role.to_string(),
+        text,
+    })
+}
+
+fn parse_claude_jsonl(path: &Path) -> ClaudeJsonlInfo {
     let mut session_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut latest: Option<DateTime<Utc>> = None;
     let mut latest_summary: Option<String> = None;
     let mut first_user: Option<String> = None;
 
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let Ok(Value::Object(item)) = serde_json::from_str::<Value>(&line) else {
-            continue;
+    let _ = for_each_bounded_line(path, JSONL_SCAN_MAX_LINE_BYTES, |raw| {
+        let Ok(Value::Object(item)) = serde_json::from_slice::<Value>(raw) else {
+            return true;
         };
 
         if session_id.is_none()
@@ -201,11 +213,13 @@ fn parse_claude_jsonl(path: &Path) -> ClaudeJsonlInfo {
                 }
             }
             Some("user") if first_user.is_none() => {
-                first_user = extract_user_message_text(&item);
+                first_user = extract_claude_message_text(&item);
             }
             _ => {}
         }
-    }
+
+        true
+    });
 
     ClaudeJsonlInfo {
         session_id,
@@ -227,20 +241,10 @@ fn resolve_project_purge_target(proj_dir: &Path) -> Option<String> {
     paths.sort();
 
     for path in paths {
-        let Ok(file) = File::open(&path) else {
-            continue;
-        };
-        let mut reader = BufReader::new(file);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            let line = String::from_utf8_lossy(&buf);
-            let Ok(Value::Object(item)) = serde_json::from_str::<Value>(&line) else {
-                continue;
+        let mut found: Option<String> = None;
+        let _ = for_each_bounded_line(&path, JSONL_SCAN_MAX_LINE_BYTES, |raw| {
+            let Ok(Value::Object(item)) = serde_json::from_slice::<Value>(raw) else {
+                return true;
             };
             if let Some(cwd) = item
                 .get("cwd")
@@ -248,11 +252,136 @@ fn resolve_project_purge_target(proj_dir: &Path) -> Option<String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
             {
-                return Some(cwd.to_string());
+                found = Some(cwd.to_string());
+                return false;
             }
+            true
+        });
+        if found.is_some() {
+            return found;
         }
     }
     None
+}
+
+struct DiscoveredJsonlFile {
+    proj_dir: PathBuf,
+    file_path: PathBuf,
+    file_meta: Metadata,
+    session_id: String,
+    info: ClaudeJsonlInfo,
+}
+
+fn scan_projects_dir(root: &Path, progress: &dyn Fn(String)) -> Vec<DiscoveredJsonlFile> {
+    let projects_dir = root.join("projects");
+    let Ok(project_entries) = fs::read_dir(&projects_dir) else {
+        return Vec::new();
+    };
+
+    let mut files = Vec::new();
+    let mut checked: usize = 0;
+
+    for proj_res in project_entries {
+        let Ok(proj_entry) = proj_res else {
+            continue;
+        };
+        let proj_dir = proj_entry.path();
+        let Ok(proj_meta) = fs::symlink_metadata(&proj_dir) else {
+            continue;
+        };
+        if proj_meta.file_type().is_symlink() || !proj_meta.is_dir() {
+            continue;
+        }
+
+        let Ok(file_entries) = fs::read_dir(&proj_dir) else {
+            continue;
+        };
+
+        for file_res in file_entries {
+            let Ok(file_entry) = file_res else {
+                continue;
+            };
+            let file_path = file_entry.path();
+            let Ok(file_meta) = fs::symlink_metadata(&file_path) else {
+                continue;
+            };
+            if file_meta.file_type().is_symlink()
+                || !file_meta.is_file()
+                || file_path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+            {
+                continue;
+            }
+
+            checked += 1;
+            progress(format!(
+                "正在扫描 Claude Code projects/，已检查 {checked} 个会话"
+            ));
+
+            let info = parse_claude_jsonl(&file_path);
+            let session_id = info
+                .session_id
+                .clone()
+                .or_else(|| {
+                    file_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_default();
+            if !is_safe_session_id(&session_id) {
+                continue;
+            }
+
+            files.push(DiscoveredJsonlFile {
+                proj_dir: proj_dir.clone(),
+                file_path,
+                file_meta,
+                session_id,
+                info,
+            });
+        }
+    }
+
+    files
+}
+
+fn collect_project_session_ids(root: &Path, target_path: &str) -> HashSet<String> {
+    let target_canon = canonical_directory(Path::new(target_path));
+    let files = scan_projects_dir(root, &|_| {});
+
+    let mut by_proj: HashMap<PathBuf, Vec<(String, Option<PathBuf>)>> = HashMap::new();
+    let mut matching_projs: HashSet<PathBuf> = HashSet::new();
+
+    for file in files {
+        let cwd_canon = file
+            .info
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+            .map(|s| canonical_directory(Path::new(s)));
+        if cwd_canon.as_ref() == Some(&target_canon) {
+            matching_projs.insert(file.proj_dir.clone());
+        }
+        by_proj
+            .entry(file.proj_dir)
+            .or_default()
+            .push((file.session_id, cwd_canon));
+    }
+
+    let mut ids = HashSet::new();
+    for proj_dir in matching_projs {
+        if let Some(records) = by_proj.get(&proj_dir) {
+            for (sid, cwd_canon) in records {
+                if cwd_canon.is_none() || cwd_canon.as_ref() == Some(&target_canon) {
+                    ids.insert(sid.clone());
+                }
+            }
+        }
+    }
+    ids
 }
 
 fn describe_data_entry(
@@ -361,12 +490,186 @@ fn describe_data_entry(
     )
 }
 
-fn format_secs(dur: Duration) -> String {
-    let secs = dur.as_secs_f64();
-    if (secs - secs.round()).abs() < 1e-6 {
-        format!("{}", secs.round() as u64)
-    } else {
-        format!("{secs:.2}")
+fn effective_claude_cli_root() -> PathBuf {
+    resolve_home_root("CLAUDE_CONFIG_DIR", &[".claude"])
+}
+
+#[cfg(test)]
+fn effective_claude_cli_root_from(config_dir: Option<&OsStr>) -> PathBuf {
+    if let Some(val) = config_dir.filter(|v| !v.is_empty()) {
+        let path = Path::new(val);
+        let mut comps = path.components();
+        if let Some(Component::Normal(first)) = comps.next()
+            && first == "~"
+        {
+            let mut expanded = default_home_root(&[]);
+            if !expanded.as_os_str().is_empty() {
+                for comp in comps {
+                    expanded.push(comp);
+                }
+                return expanded;
+            }
+        }
+        return path.to_path_buf();
+    }
+    default_home_root(&[".claude"])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClaudeAgentsParse {
+    EmptyValid,
+    FullValid {
+        active_by_id: HashMap<String, String>,
+        active_cwds: HashSet<PathBuf>,
+    },
+    IncompleteOrFailed {
+        active_by_id: HashMap<String, String>,
+        active_cwds: HashSet<PathBuf>,
+        reason: String,
+    },
+}
+
+enum AgentsSnapshot {
+    Full {
+        fetched_at: Instant,
+        active_by_id: HashMap<String, String>,
+    },
+    IncompleteOrFailed {
+        fetched_at: Instant,
+        active_by_id: HashMap<String, String>,
+        reason: String,
+    },
+}
+
+// Denylist only explicit terminal/inactive states; interactive sessions with missing or "idle"
+// status remain active so they are treated as Running.
+fn is_agent_entry_inactive(obj: &Map<String, Value>) -> bool {
+    if obj.get("running").and_then(Value::as_bool) == Some(false) {
+        return true;
+    }
+    if obj.get("active").and_then(Value::as_bool) == Some(false) {
+        return true;
+    }
+    for key in ["status", "state"] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+            let normalized = val.trim().to_ascii_lowercase();
+            if matches!(
+                normalized.as_str(),
+                "completed"
+                    | "done"
+                    | "stopped"
+                    | "exited"
+                    | "failed"
+                    | "cancelled"
+                    | "canceled"
+                    | "terminated"
+                    | "killed"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_agent_session_id(obj: &Map<String, Value>) -> Option<String> {
+    for key in ["sessionId", "session_id", "id"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_agent_cwd(obj: &Map<String, Value>) -> Option<String> {
+    for key in ["cwd", "workingDirectory", "working_directory"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && (Path::new(trimmed).is_absolute() || trimmed.starts_with('~'))
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_agent_running_status(obj: &Map<String, Value>) -> String {
+    for key in ["status", "state"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if !normalized.is_empty() {
+                return if normalized == "idle" {
+                    "running".to_string()
+                } else {
+                    normalized
+                };
+            }
+        }
+    }
+    "running".to_string()
+}
+
+fn parse_claude_agents_output(raw_stdout: &str) -> ClaudeAgentsParse {
+    let clean = strip_ansi_csi(raw_stdout);
+    let Ok(val) = serde_json::from_str::<Value>(clean.trim()) else {
+        return ClaudeAgentsParse::IncompleteOrFailed {
+            active_by_id: HashMap::new(),
+            active_cwds: HashSet::new(),
+            reason: "claude agents --json 输出不是合法 JSON".to_string(),
+        };
+    };
+    let Value::Array(items) = val else {
+        return ClaudeAgentsParse::IncompleteOrFailed {
+            active_by_id: HashMap::new(),
+            active_cwds: HashSet::new(),
+            reason: "claude agents --json 输出不是 JSON 数组".to_string(),
+        };
+    };
+    if items.is_empty() {
+        return ClaudeAgentsParse::EmptyValid;
+    }
+
+    let mut invalid_entries: usize = 0;
+    let mut active_by_id: HashMap<String, String> = HashMap::new();
+    let mut active_cwds: HashSet<PathBuf> = HashSet::new();
+
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            invalid_entries += 1;
+            continue;
+        };
+        if is_agent_entry_inactive(obj) {
+            continue;
+        }
+        if let Some(cwd) = extract_agent_cwd(obj) {
+            active_cwds.insert(canonical_directory(Path::new(&cwd)));
+        }
+        let Some(session_id) = extract_agent_session_id(obj) else {
+            invalid_entries += 1;
+            continue;
+        };
+        let status = extract_agent_running_status(obj);
+        active_by_id.entry(session_id).or_insert(status);
+    }
+
+    if invalid_entries > 0 {
+        return ClaudeAgentsParse::IncompleteOrFailed {
+            active_by_id,
+            active_cwds,
+            reason: format!(
+                "claude agents --json 解析不完整（{invalid_entries} 条记录格式无效或缺少会话 ID）"
+            ),
+        };
+    }
+
+    ClaudeAgentsParse::FullValid {
+        active_by_id,
+        active_cwds,
     }
 }
 
@@ -375,21 +678,140 @@ pub struct ClaudeProvider {
     root: PathBuf,
     bin: Option<PathBuf>,
     timeout: Duration,
+    cli_enabled_for_test: bool,
+    #[cfg(test)]
+    cli_root_override: Option<PathBuf>,
 }
 
 impl ClaudeProvider {
-    /// Construct a `ClaudeProvider` from environment variables (`CLAUDE_HOME`, `CLAUDE_BIN`, `CODU_TIMEOUT`).
+    /// Construct a `ClaudeProvider` from environment variables
+    /// (`CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, `CLAUDE_BIN`, `CODU_TIMEOUT`).
     pub fn from_env() -> Self {
+        let root = if std::env::var_os("CLAUDE_HOME").is_some_and(|v| !v.is_empty()) {
+            resolve_home_root("CLAUDE_HOME", &[".claude"])
+        } else {
+            effective_claude_cli_root()
+        };
         Self {
-            root: resolve_home_root("CLAUDE_HOME", &[".claude"]),
+            root,
             bin: resolve_binary("CLAUDE_BIN", "claude"),
             timeout: operation_timeout(),
+            cli_enabled_for_test: false,
+            #[cfg(test)]
+            cli_root_override: None,
         }
     }
 
     /// Construct a `ClaudeProvider` with explicit configuration (primarily for testing).
+    ///
+    /// Leaves `cli_enabled_for_test` as `false` so non-matching roots enforce the root-consistency guard.
     pub fn with_config(root: PathBuf, bin: Option<PathBuf>, timeout: Duration) -> Self {
-        Self { root, bin, timeout }
+        Self {
+            root,
+            bin,
+            timeout,
+            cli_enabled_for_test: false,
+            #[cfg(test)]
+            cli_root_override: None,
+        }
+    }
+
+    /// Construct a `ClaudeProvider` with explicit CLI consistency toggle for unit tests.
+    pub fn with_test_cli_config(
+        root: PathBuf,
+        bin: Option<PathBuf>,
+        timeout: Duration,
+        cli_enabled: bool,
+    ) -> Self {
+        Self {
+            root,
+            bin,
+            timeout,
+            cli_enabled_for_test: cli_enabled,
+            #[cfg(test)]
+            cli_root_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_test_env(
+        claude_home: Option<&OsStr>,
+        claude_config_dir: Option<&OsStr>,
+        bin: Option<PathBuf>,
+    ) -> Self {
+        let cli_root = effective_claude_cli_root_from(claude_config_dir);
+        let root = if let Some(val) = claude_home.filter(|v| !v.is_empty()) {
+            effective_claude_cli_root_from(Some(val))
+        } else {
+            cli_root.clone()
+        };
+        Self {
+            root,
+            bin,
+            timeout: Duration::from_secs(5),
+            cli_enabled_for_test: false,
+            cli_root_override: Some(cli_root),
+        }
+    }
+
+    fn cli_root_consistent(&self) -> bool {
+        if self.cli_enabled_for_test {
+            return true;
+        }
+        #[cfg(test)]
+        if let Some(ref override_root) = self.cli_root_override {
+            return canonical_directory(&self.root) == canonical_directory(override_root);
+        }
+        canonical_directory(&self.root) == canonical_directory(&effective_claude_cli_root())
+    }
+
+    fn can_use_claude_cli(&self) -> bool {
+        self.bin.is_some() && self.cli_root_consistent()
+    }
+
+    fn probe_claude_agents(&self, timeout: Duration) -> ClaudeAgentsParse {
+        if !self.cli_root_consistent() {
+            return ClaudeAgentsParse::IncompleteOrFailed {
+                active_by_id: HashMap::new(),
+                active_cwds: HashSet::new(),
+                reason: "当前浏览的数据目录与 Claude CLI 配置目录不一致".to_string(),
+            };
+        }
+        let Some(ref bin) = self.bin else {
+            return ClaudeAgentsParse::IncompleteOrFailed {
+                active_by_id: HashMap::new(),
+                active_cwds: HashSet::new(),
+                reason: "找不到 claude 命令".to_string(),
+            };
+        };
+
+        let out = match run_noninteractive_command(bin, &["agents", "--json"], timeout) {
+            Ok(out) => out,
+            Err(err) => {
+                return ClaudeAgentsParse::IncompleteOrFailed {
+                    active_by_id: HashMap::new(),
+                    active_cwds: HashSet::new(),
+                    reason: format!("claude agents --json 调用失败：{err}"),
+                };
+            }
+        };
+
+        if !out.success {
+            let detail = if !out.stderr.trim().is_empty() {
+                normalize_text(&out.stderr)
+            } else if !out.stdout.trim().is_empty() {
+                normalize_text(&strip_ansi_csi(&out.stdout))
+            } else {
+                format!("退出码 {}", out.exit_code.unwrap_or(-1))
+            };
+            return ClaudeAgentsParse::IncompleteOrFailed {
+                active_by_id: HashMap::new(),
+                active_cwds: HashSet::new(),
+                reason: format!("claude agents --json 失败：{detail}"),
+            };
+        }
+
+        parse_claude_agents_output(&out.stdout)
     }
 
     fn run_claude_command(&self, args: &[&str]) -> ActionResult {
@@ -397,81 +819,188 @@ impl ClaudeProvider {
             return ActionResult::err("找不到 claude 命令");
         };
 
-        let mut child = match Command::new(bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(err) => {
-                return ActionResult::err(err.to_string());
-            }
+        let out = match run_noninteractive_command(bin, args, self.timeout) {
+            Ok(out) => out,
+            Err(err) => return ActionResult::err(err),
         };
 
-        let stdout_handle = child.stdout.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).into_owned()
-            })
-        });
-        let stderr_handle = child.stderr.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).into_owned()
-            })
-        });
-
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return ActionResult::err(err.to_string());
-                }
-            }
-        };
-
-        let stdout = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-
-        let Some(exit_status) = status else {
-            return ActionResult::err(format!("Claude 操作在 {} 秒后超时", format_secs(self.timeout)));
-        };
-
-        if exit_status.success() {
-            let detail = if !stdout.trim().is_empty() {
-                stdout.trim().to_string()
+        if out.success {
+            let detail = if !out.stdout.trim().is_empty() {
+                out.stdout.trim().to_string()
             } else {
-                stderr.trim().to_string()
+                out.stderr.trim().to_string()
             };
             ActionResult::ok(detail)
         } else {
-            let detail = if !stderr.trim().is_empty() {
-                stderr.trim().to_string()
-            } else if !stdout.trim().is_empty() {
-                stdout.trim().to_string()
+            let detail = if !out.stderr.trim().is_empty() {
+                out.stderr.trim().to_string()
+            } else if !out.stdout.trim().is_empty() {
+                out.stdout.trim().to_string()
             } else {
-                format!("claude 返回状态码 {}", exit_status.code().unwrap_or(-1))
+                format!("claude 返回状态码 {}", out.exit_code.unwrap_or(-1))
             };
             ActionResult::err(detail)
+        }
+    }
+
+    fn validate_delete_target_path(&self, session: &Session) -> Result<PathBuf, String> {
+        let Some(ref path) = session.path else {
+            return Err("会话缺少本地文件路径".to_string());
+        };
+
+        if path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            || path
+                .to_string_lossy()
+                .split(['/', '\\'])
+                .any(|seg| seg == "." || seg == "..")
+        {
+            return Err("目标路径包含非法相对组件，拒绝删除".to_string());
+        }
+
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            return Err("目标不是 .jsonl 会话文件，拒绝删除".to_string());
+        }
+
+        let Some(file_name) = path.file_name() else {
+            return Err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string());
+        };
+        let Some(proj_dir) = path.parent() else {
+            return Err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string());
+        };
+        let Some(proj_name) = proj_dir.file_name() else {
+            return Err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string());
+        };
+
+        let Ok(expected_projects) = self.root.join("projects").canonicalize() else {
+            return Err("无法解析 Claude projects 目录".to_string());
+        };
+
+        let actual_projects = proj_dir.parent().and_then(|p| p.canonicalize().ok());
+        if actual_projects.as_ref() != Some(&expected_projects) {
+            return Err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string());
+        }
+
+        let expected_proj_dir = expected_projects.join(proj_name);
+        let proj_is_real_dir = fs::symlink_metadata(&expected_proj_dir)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir());
+        let resolved_proj_parent = expected_proj_dir
+            .canonicalize()
+            .ok()
+            .and_then(|c| c.parent().map(Path::to_path_buf));
+
+        if !proj_is_real_dir || resolved_proj_parent.as_ref() != Some(&expected_projects) {
+            return Err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string());
+        }
+
+        let target = expected_proj_dir.join(file_name);
+        let meta = fs::symlink_metadata(&target)
+            .map_err(|err| format!("无法读取会话文件：{err}"))?;
+
+        if meta.file_type().is_symlink() {
+            return Err("拒绝删除符号链接".to_string());
+        }
+        if !meta.is_file() {
+            return Err("目标不是普通文件，拒绝删除".to_string());
+        }
+
+        let resolved_projects = target
+            .canonicalize()
+            .ok()
+            .and_then(|c| c.parent().and_then(|p| p.parent()).map(Path::to_path_buf));
+
+        if resolved_projects.as_ref() != Some(&expected_projects) {
+            return Err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string());
+        }
+
+        Ok(target)
+    }
+
+    fn delete_one_session(
+        &self,
+        session: &Session,
+        allow_local_delete: bool,
+        snapshot: &mut Option<AgentsSnapshot>,
+    ) -> ActionResult {
+        if !is_safe_session_id(&session.session_id) {
+            return ActionResult::err("会话 ID 包含非法字符，拒绝删除");
+        }
+        if session.runtime_state == SessionRuntimeState::Running {
+            return ActionResult::err("会话正在运行，默认禁止删除");
+        }
+        if !allow_local_delete {
+            return ActionResult::err(REFUSE_DEFAULT_DELETE);
+        }
+
+        if let Err(msg) = self.validate_delete_target_path(session) {
+            return ActionResult::err(msg);
+        }
+
+        if self.can_use_claude_cli() {
+            let need_reprobe = match snapshot {
+                None => true,
+                Some(AgentsSnapshot::Full { fetched_at, .. })
+                | Some(AgentsSnapshot::IncompleteOrFailed { fetched_at, .. }) => {
+                    fetched_at.elapsed() >= REPROBE_TTL
+                }
+            };
+            if need_reprobe {
+                *snapshot = Some(match self.probe_claude_agents(reprobe_timeout(self.timeout)) {
+                    ClaudeAgentsParse::EmptyValid => AgentsSnapshot::Full {
+                        fetched_at: Instant::now(),
+                        active_by_id: HashMap::new(),
+                    },
+                    ClaudeAgentsParse::FullValid { active_by_id, .. } => AgentsSnapshot::Full {
+                        fetched_at: Instant::now(),
+                        active_by_id,
+                    },
+                    ClaudeAgentsParse::IncompleteOrFailed {
+                        active_by_id,
+                        reason,
+                        ..
+                    } => AgentsSnapshot::IncompleteOrFailed {
+                        fetched_at: Instant::now(),
+                        active_by_id,
+                        reason,
+                    },
+                });
+            }
+
+            match snapshot {
+                Some(AgentsSnapshot::Full { active_by_id, .. }) => {
+                    if active_by_id.contains_key(&session.session_id) {
+                        return ActionResult::err("会话正在运行，已中止删除");
+                    }
+                }
+                Some(AgentsSnapshot::IncompleteOrFailed {
+                    active_by_id,
+                    reason,
+                    ..
+                }) => {
+                    if active_by_id.contains_key(&session.session_id) {
+                        return ActionResult::err("会话正在运行，已中止删除");
+                    }
+                    if session.runtime_state != SessionRuntimeState::Unknown {
+                        return ActionResult::err(format!(
+                            "删除前实时状态复核失败，已中止：{reason}"
+                        ));
+                    }
+                }
+                None => unreachable!("snapshot populated above"),
+            }
+        }
+
+        // Re-verify containment right before unlinking to prevent symlink-swap TOCTOU during probe.
+        let target = match self.validate_delete_target_path(session) {
+            Ok(target) => target,
+            Err(msg) => return ActionResult::err(msg),
+        };
+
+        match fs::remove_file(&target) {
+            Ok(()) => ActionResult::ok(""),
+            Err(err) => ActionResult::err(err.to_string()),
         }
     }
 }
@@ -506,104 +1035,97 @@ impl Provider for ClaudeProvider {
     ) -> DiscoveryResult {
         let canon_dir = directory.map(canonical_directory);
         let dir_ref = canon_dir.as_deref();
-        let projects_dir = self.root.join("projects");
-
-        let Ok(project_entries) = fs::read_dir(&projects_dir) else {
-            return DiscoveryResult {
-                sessions: Vec::new(),
-                fallback_note: None,
-            };
-        };
+        let files = scan_projects_dir(&self.root, progress);
 
         let mut rows: HashMap<String, Session> = HashMap::new();
-        let mut checked: usize = 0;
+        let can_resume = self.cli_root_consistent();
 
-        for proj_res in project_entries {
-            let Ok(proj_entry) = proj_res else {
-                continue;
-            };
-            let proj_dir = proj_entry.path();
-            let Ok(proj_meta) = fs::symlink_metadata(&proj_dir) else {
-                continue;
-            };
-            if proj_meta.file_type().is_symlink() || !proj_meta.is_dir() {
+        for file in files {
+            let cwd = file.info.cwd.unwrap_or_default();
+            if let Some(target_dir) = dir_ref
+                && (cwd.is_empty() || canonical_directory(Path::new(&cwd)) != target_dir)
+            {
                 continue;
             }
 
-            let Ok(file_entries) = fs::read_dir(&proj_dir) else {
-                continue;
+            let updated = file
+                .info
+                .updated
+                .or_else(|| file.file_meta.modified().ok().map(DateTime::<Utc>::from))
+                .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
+
+            let candidate = Session {
+                source: ProviderKind::Claude,
+                updated,
+                state: "local".to_string(),
+                status: "unknown".to_string(),
+                runtime_state: SessionRuntimeState::Unknown,
+                can_resume,
+                has_official_delete: false,
+                has_local_delete: true,
+                is_current_dir: false,
+                session_id: file.session_id.clone(),
+                size_bytes: Some(file.file_meta.len()),
+                size_error: None,
+                title: file.info.title.unwrap_or_else(|| DEFAULT_TITLE.to_string()),
+                cwd,
+                path: Some(file.file_path),
             };
 
-            for file_res in file_entries {
-                let Ok(file_entry) = file_res else {
-                    continue;
-                };
-                let file_path = file_entry.path();
-                let Ok(file_meta) = fs::symlink_metadata(&file_path) else {
-                    continue;
-                };
-                if file_meta.file_type().is_symlink()
-                    || !file_meta.is_file()
-                    || file_path.extension().and_then(|e| e.to_str()) != Some("jsonl")
-                {
-                    continue;
+            let replace = rows
+                .get(&file.session_id)
+                .is_none_or(|existing| candidate.updated > existing.updated);
+            if replace {
+                rows.insert(file.session_id, candidate);
+            }
+        }
+
+        let mut fallback_note: Option<String> = None;
+        if !rows.is_empty() {
+            if !self.cli_root_consistent() {
+                fallback_note = Some(
+                    "当前浏览的数据目录与 Claude CLI 配置目录不一致；请设置匹配的 CLAUDE_CONFIG_DIR 以启用状态探测与恢复"
+                        .to_string(),
+                );
+            } else if self.bin.is_some() {
+                progress("正在通过 claude agents 查询会话运行状态".to_string());
+                match self.probe_claude_agents(probe_timeout(self.timeout)) {
+                    ClaudeAgentsParse::EmptyValid => {
+                        for session in rows.values_mut() {
+                            session.runtime_state = SessionRuntimeState::Idle;
+                            session.status = "idle".to_string();
+                        }
+                    }
+                    ClaudeAgentsParse::FullValid { active_by_id, .. } => {
+                        for session in rows.values_mut() {
+                            if let Some(status) = active_by_id.get(&session.session_id) {
+                                session.runtime_state = SessionRuntimeState::Running;
+                                session.status = status.clone();
+                            } else {
+                                session.runtime_state = SessionRuntimeState::Idle;
+                                session.status = "idle".to_string();
+                            }
+                        }
+                    }
+                    ClaudeAgentsParse::IncompleteOrFailed {
+                        active_by_id,
+                        reason,
+                        ..
+                    } => {
+                        for session in rows.values_mut() {
+                            if let Some(status) = active_by_id.get(&session.session_id) {
+                                session.runtime_state = SessionRuntimeState::Running;
+                                session.status = status.clone();
+                            } else {
+                                session.runtime_state = SessionRuntimeState::Unknown;
+                                session.status = "unknown".to_string();
+                            }
+                        }
+                        fallback_note = Some(reason);
+                    }
                 }
-
-                checked += 1;
-                progress(format!("正在扫描 Claude Code projects/，已检查 {checked} 个会话"));
-
-                let info = parse_claude_jsonl(&file_path);
-                let session_id = info
-                    .session_id
-                    .or_else(|| {
-                        file_path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                    })
-                    .unwrap_or_default();
-                if session_id.is_empty() {
-                    continue;
-                }
-
-                let cwd = info.cwd.unwrap_or_default();
-                if let Some(target_dir) = dir_ref
-                    && (cwd.is_empty() || canonical_directory(Path::new(&cwd)) != target_dir)
-                {
-                    continue;
-                }
-
-                let updated = info
-                    .updated
-                    .or_else(|| file_meta.modified().ok().map(DateTime::<Utc>::from))
-                    .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
-
-                let candidate = Session {
-                    source: ProviderKind::Claude,
-                    updated,
-                    state: "local".to_string(),
-                    status: "unknown".to_string(),
-                    runtime_state: SessionRuntimeState::Unknown,
-                    can_resume: true,
-                    has_official_delete: false,
-                    has_local_delete: true,
-                    is_current_dir: false,
-                    session_id: session_id.clone(),
-                    size_bytes: Some(file_meta.len()),
-                    size_error: None,
-                    title: info.title.unwrap_or_else(|| DEFAULT_TITLE.to_string()),
-                    cwd,
-                    path: Some(file_path),
-                };
-
-                let replace = rows
-                    .get(&session_id)
-                    .is_none_or(|existing| candidate.updated > existing.updated);
-                if replace {
-                    rows.insert(session_id, candidate);
-                }
+            } else {
+                fallback_note = Some("未找到 claude 命令，无法探测实时运行状态".to_string());
             }
         }
 
@@ -611,94 +1133,23 @@ impl Provider for ClaudeProvider {
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated));
         DiscoveryResult {
             sessions,
-            fallback_note: None,
+            fallback_note,
         }
     }
 
     fn delete_session(&self, session: &Session, allow_local_delete: bool) -> ActionResult {
-        if !allow_local_delete {
-            return ActionResult::err(REFUSE_DEFAULT_DELETE);
-        }
+        self.delete_sessions(std::slice::from_ref(session), allow_local_delete)
+            .into_iter()
+            .next()
+            .expect("single-session slice always yields one result")
+    }
 
-        let Some(ref path) = session.path else {
-            return ActionResult::err("会话缺少本地文件路径");
-        };
-
-        if path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-            || path
-                .to_string_lossy()
-                .split(['/', '\\'])
-                .any(|seg| seg == "." || seg == "..")
-        {
-            return ActionResult::err("目标路径包含非法相对组件，拒绝删除");
-        }
-
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            return ActionResult::err("目标不是 .jsonl 会话文件，拒绝删除");
-        }
-
-        let Some(file_name) = path.file_name() else {
-            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
-        };
-        let Some(proj_dir) = path.parent() else {
-            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
-        };
-        let Some(proj_name) = proj_dir.file_name() else {
-            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
-        };
-
-        let Ok(expected_projects) = self.root.join("projects").canonicalize() else {
-            return ActionResult::err("无法解析 Claude projects 目录");
-        };
-
-        let actual_projects = proj_dir.parent().and_then(|p| p.canonicalize().ok());
-        if actual_projects.as_ref() != Some(&expected_projects) {
-            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
-        }
-
-        let expected_proj_dir = expected_projects.join(proj_name);
-        let proj_is_real_dir = fs::symlink_metadata(&expected_proj_dir)
-            .ok()
-            .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir());
-        let resolved_proj_parent = expected_proj_dir
-            .canonicalize()
-            .ok()
-            .and_then(|c| c.parent().map(Path::to_path_buf));
-
-        if !proj_is_real_dir || resolved_proj_parent.as_ref() != Some(&expected_projects) {
-            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
-        }
-
-        let target = expected_proj_dir.join(file_name);
-        let meta = match fs::symlink_metadata(&target) {
-            Ok(meta) => meta,
-            Err(err) => {
-                return ActionResult::err(format!("无法读取会话文件：{err}"));
-            }
-        };
-
-        if meta.file_type().is_symlink() {
-            return ActionResult::err("拒绝删除符号链接");
-        }
-        if !meta.is_file() {
-            return ActionResult::err("目标不是普通文件，拒绝删除");
-        }
-
-        let resolved_projects = target
-            .canonicalize()
-            .ok()
-            .and_then(|c| c.parent().and_then(|p| p.parent()).map(Path::to_path_buf));
-
-        if resolved_projects.as_ref() != Some(&expected_projects) {
-            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
-        }
-
-        match fs::remove_file(&target) {
-            Ok(()) => ActionResult::ok(""),
-            Err(err) => ActionResult::err(err.to_string()),
-        }
+    fn delete_sessions(&self, sessions: &[Session], allow_local_delete: bool) -> Vec<ActionResult> {
+        let mut snapshot: Option<AgentsSnapshot> = None;
+        sessions
+            .iter()
+            .map(|session| self.delete_one_session(session, allow_local_delete, &mut snapshot))
+            .collect()
     }
 
     fn toggle_archive(&self, _session: &Session) -> ActionResult {
@@ -706,6 +1157,18 @@ impl Provider for ClaudeProvider {
     }
 
     fn resume_command(&self, session: &Session) -> Result<Vec<String>, String> {
+        if !is_safe_session_id(&session.session_id) {
+            return Err("会话 ID 包含非法字符，拒绝恢复".to_string());
+        }
+        if !self.cli_root_consistent() {
+            return Err(
+                "当前浏览的数据目录与 Claude CLI 配置目录不一致，拒绝调用 claude 恢复会话；请设置匹配的 CLAUDE_CONFIG_DIR"
+                    .to_string(),
+            );
+        }
+        if !session.can_resume {
+            return Err("当前会话不支持恢复".to_string());
+        }
         let Some(ref bin) = self.bin else {
             return Err("找不到 claude 命令".to_string());
         };
@@ -714,6 +1177,19 @@ impl Provider for ClaudeProvider {
             "--resume".to_string(),
             session.session_id.clone(),
         ])
+    }
+
+    fn session_preview(&self, session: &Session, max_messages: usize) -> Vec<PreviewMessage> {
+        if max_messages == 0 || !is_safe_session_id(&session.session_id) {
+            return Vec::new();
+        }
+        let Some(ref path) = session.path else {
+            return Vec::new();
+        };
+        let Ok(lines) = read_bounded_preview_lines(path) else {
+            return Vec::new();
+        };
+        collect_preview_messages(lines, max_messages, parse_claude_preview_line)
     }
 
     fn list_data_entries(&self, directory: &Path) -> std::io::Result<Vec<DataEntry>> {
@@ -801,6 +1277,47 @@ impl Provider for ClaudeProvider {
         if trimmed.is_empty() || trimmed.starts_with('-') || !Path::new(trimmed).is_absolute() {
             return ActionResult::err("缺少可清理的项目路径或路径无效");
         }
+        if !self.cli_root_consistent() {
+            return ActionResult::err(
+                "当前浏览的数据目录与 Claude CLI 配置目录不一致；请设置匹配的 CLAUDE_CONFIG_DIR 后再执行 purge",
+            );
+        }
+        if self.bin.is_none() {
+            return ActionResult::err("找不到 claude 命令");
+        }
+
+        if !dry_run && self.can_use_claude_cli() {
+            let target_canon = canonical_directory(Path::new(trimmed));
+            let project_session_ids = collect_project_session_ids(&self.root, trimmed);
+            let (active_by_id, active_cwds) =
+                match self.probe_claude_agents(reprobe_timeout(self.timeout)) {
+                    ClaudeAgentsParse::EmptyValid => (HashMap::new(), HashSet::new()),
+                    ClaudeAgentsParse::FullValid {
+                        active_by_id,
+                        active_cwds,
+                    } => (active_by_id, active_cwds),
+                    ClaudeAgentsParse::IncompleteOrFailed { reason, .. } => {
+                        return ActionResult::err(format!(
+                            "purge 前实时状态探测失败，已中止：{reason}"
+                        ));
+                    }
+                };
+
+            if active_cwds.contains(&target_canon) {
+                return ActionResult::err(
+                    "检测到目标项目存在正在运行的 Claude 会话（匹配工作目录），已拒绝执行 purge",
+                );
+            }
+            if project_session_ids
+                .iter()
+                .any(|sid| active_by_id.contains_key(sid))
+            {
+                return ActionResult::err(
+                    "检测到目标项目存在正在运行的 Claude 会话（匹配会话 ID），已拒绝执行 purge",
+                );
+            }
+        }
+
         let flag = if dry_run { "--dry-run" } else { "--yes" };
         self.run_claude_command(&["purge", flag, trimmed])
     }
@@ -810,6 +1327,7 @@ impl Provider for ClaudeProvider {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs::File;
     use std::io::Write;
     use tempfile::TempDir;
 
@@ -1002,7 +1520,7 @@ mod tests {
             Duration::from_secs(5),
         );
         let result = provider.discover_sessions(None, &noop_progress);
-        assert!(result.fallback_note.is_none());
+        assert!(result.fallback_note.is_some());
         assert_eq!(result.sessions.len(), 4);
 
         let by_id: HashMap<&str, &Session> = result
@@ -1015,6 +1533,10 @@ mod tests {
         assert_eq!(s1.source, ProviderKind::Claude);
         assert_eq!(s1.state, "local");
         assert_eq!(s1.status, "unknown");
+        assert_eq!(s1.runtime_state, SessionRuntimeState::Unknown);
+        assert!(!s1.can_resume);
+        assert!(!s1.has_official_delete);
+        assert!(s1.has_local_delete);
         assert_eq!(s1.title, "Latest summary title");
         assert_eq!(s1.cwd, repo_a_str);
         assert_eq!(s1.path.as_deref(), Some(s1_file.as_path()));
@@ -1059,6 +1581,12 @@ mod tests {
             Some(PathBuf::from("/usr/local/bin/claude")),
             Duration::from_secs(5),
         );
+        let cli_provider = ClaudeProvider::with_test_cli_config(
+            root.path().to_path_buf(),
+            Some(PathBuf::from("/usr/local/bin/claude")),
+            Duration::from_secs(5),
+            true,
+        );
 
         let caps = provider.capabilities();
         assert!(!caps.can_archive);
@@ -1069,7 +1597,7 @@ mod tests {
 
         let valid_session = make_session("sess-valid", Some(valid_jsonl.clone()));
         assert_eq!(
-            provider.resume_command(&valid_session).unwrap(),
+            cli_provider.resume_command(&valid_session).unwrap(),
             vec![
                 "/usr/local/bin/claude".to_string(),
                 "--resume".to_string(),
@@ -1281,6 +1809,10 @@ mod tests {
             let script = format!(
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> {log:?}\n\
+                 if [ \"$1\" = \"agents\" ] && [ \"$2\" = \"--json\" ]; then\n\
+                   printf '[]\\n'\n\
+                   exit 0\n\
+                 fi\n\
                  if [ \"$2\" = \"--dry-run\" ] && [ \"$3\" = \"/tmp/fail-repo\" ]; then\n\
                    echo \"dry-run error: unsupported\" >&2\n\
                    exit 2\n\
@@ -1301,10 +1833,11 @@ mod tests {
             perms.set_mode(0o755);
             fs::set_permissions(&fake_cli, perms).unwrap();
 
-            let provider = ClaudeProvider::with_config(
+            let provider = ClaudeProvider::with_test_cli_config(
                 root.path().to_path_buf(),
                 Some(fake_cli),
                 Duration::from_secs(5),
+                true,
             );
 
             let dry_res = provider.purge_project("/tmp/my-repo", true);
@@ -1328,10 +1861,622 @@ mod tests {
                 lines,
                 vec![
                     "purge --dry-run /tmp/my-repo",
+                    "agents --json",
                     "purge --yes /tmp/my-repo",
                     "purge --dry-run /tmp/fail-repo",
                 ]
             );
         }
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join(name);
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_claude_agents_fail_closed_denylist_and_three_states() {
+        let root = TempDir::new().unwrap();
+        let projects = root.path().join("projects");
+        let proj = projects.join("-tmp-demo");
+        fs::create_dir_all(&proj).unwrap();
+
+        let bin_dir = TempDir::new().unwrap();
+        let called_flag = bin_dir.path().join("agents-called");
+        let mode_file = bin_dir.path().join("mode");
+        let fake_claude = write_executable_script(
+            &bin_dir,
+            "fake-claude-agents.sh",
+            &format!(
+                r#"#!/bin/sh
+echo x >> "{called}"
+mode=$(cat "{mode}")
+if [ "$1" = "agents" ] && [ "$2" = "--json" ]; then
+    if [ "$mode" = "empty" ]; then
+        printf '[]\n'
+        exit 0
+    fi
+    if [ "$mode" = "full_denylist" ]; then
+        printf '[{{"sessionId":"s-nostatus"}},{{"session_id":"s-idle-status","status":"idle"}},{{"id":"s-completed","status":"completed"}},{{"sessionId":"s-not-running","running":false}},{{"sessionId":"s-inactive","active":false}},{{"sessionId":"s-mono","status":"completed"}},{{"sessionId":"s-mono"}}]\n'
+        exit 0
+    fi
+    if [ "$mode" = "incomplete" ]; then
+        printf '[{{"sessionId":"s-nostatus"}},{{"cwd":"/tmp/no-id"}}]\n'
+        exit 0
+    fi
+    if [ "$mode" = "invalid_json" ]; then
+        printf 'not-json\n'
+        printf '[]\n' >&2
+        exit 0
+    fi
+    if [ "$mode" = "exit1" ]; then
+        printf '[]\n' >&2
+        exit 1
+    fi
+fi
+exit 1
+"#,
+                called = called_flag.display(),
+                mode = mode_file.display(),
+            ),
+        );
+
+        let provider = ClaudeProvider::with_test_cli_config(
+            root.path().to_path_buf(),
+            Some(fake_claude),
+            Duration::from_secs(5),
+            true,
+        );
+
+        // 1. Zero .jsonl files in projects/ -> does NOT spawn `claude agents`.
+        fs::write(&mode_file, "empty").unwrap();
+        let zero_disc = provider.discover_sessions(None, &noop_progress);
+        assert!(zero_disc.sessions.is_empty());
+        assert!(zero_disc.fallback_note.is_none());
+        assert!(!called_flag.exists());
+
+        // Seed local .jsonl sessions.
+        for id in [
+            "s-nostatus",
+            "s-idle-status",
+            "s-completed",
+            "s-not-running",
+            "s-inactive",
+            "s-mono",
+            "s-unlisted",
+        ] {
+            fs::write(
+                proj.join(format!("{id}.jsonl")),
+                format!("{}\n", json!({ "type": "user", "sessionId": id, "message": { "content": id } })),
+            )
+            .unwrap();
+        }
+
+        // 2. `[]` -> EmptyValid -> all local sessions become Idle.
+        fs::write(&mode_file, "empty").unwrap();
+        let empty_disc = provider.discover_sessions(None, &noop_progress);
+        assert!(empty_disc.fallback_note.is_none());
+        assert_eq!(empty_disc.sessions.len(), 7);
+        assert!(called_flag.exists());
+        for s in &empty_disc.sessions {
+            assert_eq!(s.runtime_state, SessionRuntimeState::Idle);
+            assert_eq!(s.status, "idle");
+            assert!(s.can_resume);
+            assert!(!s.has_official_delete);
+            assert!(s.has_local_delete);
+        }
+
+        // 3. FullValid with denylist (missing status / status:"idle" -> Running; completed/running:false/active:false -> Idle; monotonic merge -> Running).
+        fs::write(&mode_file, "full_denylist").unwrap();
+        let full_disc = provider.discover_sessions(None, &noop_progress);
+        assert!(full_disc.fallback_note.is_none());
+        let by_id: HashMap<&str, &Session> = full_disc
+            .sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s))
+            .collect();
+        assert_eq!(by_id["s-nostatus"].runtime_state, SessionRuntimeState::Running);
+        assert_eq!(by_id["s-idle-status"].runtime_state, SessionRuntimeState::Running);
+        assert_ne!(by_id["s-idle-status"].status, "idle");
+        assert_eq!(by_id["s-mono"].runtime_state, SessionRuntimeState::Running);
+        assert_eq!(by_id["s-completed"].runtime_state, SessionRuntimeState::Idle);
+        assert_eq!(by_id["s-not-running"].runtime_state, SessionRuntimeState::Idle);
+        assert_eq!(by_id["s-inactive"].runtime_state, SessionRuntimeState::Idle);
+        assert_eq!(by_id["s-unlisted"].runtime_state, SessionRuntimeState::Idle);
+
+        // 4. Incomplete array (1 valid active + 1 active missing sessionId) -> IncompleteOrFailed:
+        // extracted ID -> Running, unmatched local sessions -> Unknown (NEVER Idle!) + fallback_note.
+        fs::write(&mode_file, "incomplete").unwrap();
+        let inc_disc = provider.discover_sessions(None, &noop_progress);
+        assert!(inc_disc.fallback_note.is_some());
+        let inc_by_id: HashMap<&str, &Session> = inc_disc
+            .sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s))
+            .collect();
+        assert_eq!(inc_by_id["s-nostatus"].runtime_state, SessionRuntimeState::Running);
+        assert_eq!(inc_by_id["s-unlisted"].runtime_state, SessionRuntimeState::Unknown);
+        assert_eq!(inc_by_id["s-completed"].runtime_state, SessionRuntimeState::Unknown);
+
+        // 5. Invalid JSON on stdout (even if stderr has `[]`) -> IncompleteOrFailed -> all Unknown + fallback_note.
+        fs::write(&mode_file, "invalid_json").unwrap();
+        let inv_disc = provider.discover_sessions(None, &noop_progress);
+        assert!(inv_disc.fallback_note.is_some());
+        for s in &inv_disc.sessions {
+            assert_eq!(s.runtime_state, SessionRuntimeState::Unknown);
+        }
+
+        // 6. Exit 1 (even if stderr has `[]`) -> IncompleteOrFailed -> all Unknown + fallback_note.
+        fs::write(&mode_file, "exit1").unwrap();
+        let exit1_disc = provider.discover_sessions(None, &noop_progress);
+        assert!(exit1_disc.fallback_note.is_some());
+        for s in &exit1_disc.sessions {
+            assert_eq!(s.runtime_state, SessionRuntimeState::Unknown);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_claude_root_consistency_blocks_agents_purge_and_resume() {
+        use std::ffi::OsStr;
+
+        let root = TempDir::new().unwrap();
+        let proj = root.path().join("projects").join("-tmp-repo");
+        fs::create_dir_all(&proj).unwrap();
+        let repo = TempDir::new().unwrap();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        fs::write(
+            proj.join("s1.jsonl"),
+            format!("{}\n", json!({ "type": "user", "sessionId": "s1", "cwd": repo_str })),
+        )
+        .unwrap();
+
+        let bin_dir = TempDir::new().unwrap();
+        let touched = bin_dir.path().join("cli-was-called");
+        let sentinel_claude = write_executable_script(
+            &bin_dir,
+            "sentinel-claude.sh",
+            &format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", touched.display()),
+        );
+
+        // `with_config` defaults cli_enabled_for_test = false so mismatched custom root blocks CLI calls.
+        let mismatched = ClaudeProvider::with_config(
+            root.path().to_path_buf(),
+            Some(sentinel_claude.clone()),
+            Duration::from_secs(5),
+        );
+        let disc = mismatched.discover_sessions(None, &noop_progress);
+        assert_eq!(disc.sessions.len(), 1);
+        assert!(disc.fallback_note.is_some());
+        let sess = &disc.sessions[0];
+        assert_eq!(sess.runtime_state, SessionRuntimeState::Unknown);
+        assert!(!sess.can_resume);
+        assert!(!sess.has_official_delete);
+        assert!(sess.has_local_delete);
+
+        let resume_err = mismatched.resume_command(sess).unwrap_err();
+        assert!(resume_err.contains("CLAUDE_CONFIG_DIR"));
+
+        let dry_purge = mismatched.purge_project(&repo_str, true);
+        assert!(!dry_purge.ok);
+        assert!(dry_purge.detail.contains("CLAUDE_CONFIG_DIR"));
+
+        let yes_purge = mismatched.purge_project(&repo_str, false);
+        assert!(!yes_purge.ok);
+        assert!(yes_purge.detail.contains("CLAUDE_CONFIG_DIR"));
+        assert!(!touched.exists(), "claude CLI must never be invoked on mismatched root");
+
+        // Also verify `CLAUDE_HOME` != `CLAUDE_CONFIG_DIR` vs matching `CLAUDE_CONFIG_DIR` root resolution.
+        let other_dir = TempDir::new().unwrap();
+        let env_mismatch = ClaudeProvider::from_test_env(
+            Some(root.path().as_os_str()),
+            Some(other_dir.path().as_os_str()),
+            Some(sentinel_claude.clone()),
+        );
+        assert!(!env_mismatch.cli_root_consistent());
+        assert!(!env_mismatch.purge_project(&repo_str, true).ok);
+        assert!(!touched.exists());
+
+        let env_match_config = ClaudeProvider::from_test_env(
+            None,
+            Some(root.path().as_os_str()),
+            Some(sentinel_claude.clone()),
+        );
+        assert!(env_match_config.cli_root_consistent());
+        assert_eq!(
+            canonical_directory(&env_match_config.root_dir()),
+            canonical_directory(root.path())
+        );
+
+        let env_match_both = ClaudeProvider::from_test_env(
+            Some(root.path().as_os_str()),
+            Some(root.path().as_os_str()),
+            Some(sentinel_claude),
+        );
+        assert!(env_match_both.cli_root_consistent());
+
+        // `~` expansion check for effective_claude_cli_root_from.
+        let tilde_resolved = effective_claude_cli_root_from(Some(OsStr::new("~/.claude-custom")));
+        assert!(!tilde_resolved.starts_with("~"));
+        assert!(tilde_resolved.ends_with(".claude-custom"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_claude_delete_sessions_reprobe_and_unknown_policy() {
+        let root = TempDir::new().unwrap();
+        let proj = root.path().join("projects").join("-tmp-del");
+        fs::create_dir_all(&proj).unwrap();
+
+        let p_run = proj.join("s-now-running.jsonl");
+        let p_idle_ok = proj.join("s-idle-ok.jsonl");
+        let p_idle_fail = proj.join("s-idle-fail.jsonl");
+        let p_unk_fail = proj.join("s-unknown-fail.jsonl");
+        let p_unk_run = proj.join("s-unknown-running.jsonl");
+        for (p, id) in [
+            (&p_run, "s-now-running"),
+            (&p_idle_ok, "s-idle-ok"),
+            (&p_idle_fail, "s-idle-fail"),
+            (&p_unk_fail, "s-unknown-fail"),
+            (&p_unk_run, "s-unknown-running"),
+        ] {
+            fs::write(p, format!("{}\n", json!({ "sessionId": id }))).unwrap();
+        }
+
+        let bin_dir = TempDir::new().unwrap();
+        let count_file = bin_dir.path().join("agents-count");
+        let mode_file = bin_dir.path().join("mode");
+        let fake_claude = write_executable_script(
+            &bin_dir,
+            "fake-claude-reprobe.sh",
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "agents" ] && [ "$2" = "--json" ]; then
+    echo x >> "{count}"
+    mode=$(cat "{mode}")
+    if [ "$mode" = "running_check" ]; then
+        printf '[{{"sessionId":"s-now-running","status":"idle"}}]\n'
+        exit 0
+    fi
+    if [ "$mode" = "fail" ]; then
+        echo "agent probe error" >&2
+        exit 1
+    fi
+    if [ "$mode" = "incomplete_with_running" ]; then
+        printf '[{{"sessionId":"s-unknown-running"}},{{"cwd":"/tmp/no-id"}}]\n'
+        exit 0
+    fi
+fi
+exit 1
+"#,
+                count = count_file.display(),
+                mode = mode_file.display(),
+            ),
+        );
+
+        let make_state_session = |id: &str, path: &Path, runtime_state: SessionRuntimeState| Session {
+            runtime_state,
+            status: runtime_state.as_str().to_string(),
+            ..make_session(id, Some(path.to_path_buf()))
+        };
+
+        let provider = ClaudeProvider::with_test_cli_config(
+            root.path().to_path_buf(),
+            Some(fake_claude),
+            Duration::from_secs(5),
+            true,
+        );
+
+        // 1. Live `claude agents --json` showing session now Running aborts deletion,
+        // while Idle non-running session succeeds, probing once within REPROBE_TTL.
+        fs::write(&mode_file, "running_check").unwrap();
+        let res_a = provider.delete_sessions(
+            &[
+                make_state_session("s-now-running", &p_run, SessionRuntimeState::Idle),
+                make_state_session("s-idle-ok", &p_idle_ok, SessionRuntimeState::Idle),
+            ],
+            true,
+        );
+        assert_eq!(res_a.len(), 2);
+        assert!(!res_a[0].ok);
+        assert!(res_a[0].detail.contains("运行"));
+        assert!(res_a[1].ok, "expected s-idle-ok deleted, got: {}", res_a[1].detail);
+        assert!(p_run.exists());
+        assert!(!p_idle_ok.exists());
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // 2. Probe failure on Idle fails closed (aborts delete);
+        // probe failure on Unknown proceeds with local containment delete.
+        fs::write(&count_file, "").unwrap();
+        fs::write(&mode_file, "fail").unwrap();
+        let res_b = provider.delete_sessions(
+            &[
+                make_state_session("s-idle-fail", &p_idle_fail, SessionRuntimeState::Idle),
+                make_state_session("s-unknown-fail", &p_unk_fail, SessionRuntimeState::Unknown),
+            ],
+            true,
+        );
+        assert_eq!(res_b.len(), 2);
+        assert!(!res_b[0].ok);
+        assert!(p_idle_fail.exists());
+        assert!(res_b[1].ok, "expected Unknown session deleted on probe failure, got: {}", res_b[1].detail);
+        assert!(!p_unk_fail.exists());
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // 3. Even on Unknown session, if incomplete probe extracted its ID as active, abort delete!
+        fs::write(&mode_file, "incomplete_with_running").unwrap();
+        let res_c = provider.delete_session(
+            &make_state_session("s-unknown-running", &p_unk_run, SessionRuntimeState::Unknown),
+            true,
+        );
+        assert!(!res_c.ok);
+        assert!(p_unk_run.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_claude_purge_project_blocks_running_by_cwd_or_session_id_and_fails_closed() {
+        let root = TempDir::new().unwrap();
+        let proj = root.path().join("projects").join("-tmp-purge-proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        let target_repo = TempDir::new().unwrap();
+        let target_repo_str = target_repo.path().to_string_lossy().into_owned();
+        let other_repo = TempDir::new().unwrap();
+        let other_repo_str = other_repo.path().to_string_lossy().into_owned();
+
+        fs::write(
+            proj.join("s1.jsonl"),
+            format!("{}\n", json!({ "sessionId": "proj-sess-1", "cwd": target_repo_str })),
+        )
+        .unwrap();
+        fs::write(
+            proj.join("s2.jsonl"),
+            format!("{}\n", json!({ "sessionId": "proj-sess-2" })),
+        )
+        .unwrap();
+
+        let bin_dir = TempDir::new().unwrap();
+        let purge_log = bin_dir.path().join("purge-calls.log");
+        let mode_file = bin_dir.path().join("mode");
+        let fake_claude = write_executable_script(
+            &bin_dir,
+            "fake-claude-purge-guard.sh",
+            &format!(
+                r#"#!/bin/sh
+mode=$(cat "{mode}")
+if [ "$1" = "agents" ] && [ "$2" = "--json" ]; then
+    if [ "$mode" = "match_cwd" ]; then
+        printf '[{{"sessionId":"unrelated-id","cwd":"{target_repo}"}}]\n'
+        exit 0
+    fi
+    if [ "$mode" = "match_sid" ]; then
+        printf '[{{"sessionId":"proj-sess-2","cwd":"{other_repo}"}}]\n'
+        exit 0
+    fi
+    if [ "$mode" = "fail" ]; then
+        echo "probe failed" >&2
+        exit 1
+    fi
+    if [ "$mode" = "incomplete" ]; then
+        printf '[{{"sessionId":"other","cwd":"{other_repo}"}},{{"cwd":"{other_repo}"}}]\n'
+        exit 0
+    fi
+    if [ "$mode" = "completed_only" ]; then
+        printf '[{{"sessionId":"proj-sess-1","cwd":"{target_repo}","status":"completed"}}]\n'
+        exit 0
+    fi
+fi
+if [ "$1" = "purge" ]; then
+    echo "$*" >> "{log}"
+    echo "ok $*"
+    exit 0
+fi
+exit 1
+"#,
+                mode = mode_file.display(),
+                log = purge_log.display(),
+                target_repo = target_repo_str,
+                other_repo = other_repo_str,
+            ),
+        );
+
+        let provider = ClaudeProvider::with_test_cli_config(
+            root.path().to_path_buf(),
+            Some(fake_claude),
+            Duration::from_secs(5),
+            true,
+        );
+
+        // dry_run still allowed even when active agent exists.
+        fs::write(&mode_file, "match_cwd").unwrap();
+        let dry_res = provider.purge_project(&target_repo_str, true);
+        assert!(dry_res.ok, "dry-run failed: {}", dry_res.detail);
+
+        // --yes blocked by active agent matching project cwd.
+        let block_cwd = provider.purge_project(&target_repo_str, false);
+        assert!(!block_cwd.ok);
+
+        // --yes blocked by active agent matching .jsonl sessionId inside project dir.
+        fs::write(&mode_file, "match_sid").unwrap();
+        let block_sid = provider.purge_project(&target_repo_str, false);
+        assert!(!block_sid.ok);
+
+        // --yes fails closed on probe exit 1 or incomplete JSON.
+        fs::write(&mode_file, "fail").unwrap();
+        assert!(!provider.purge_project(&target_repo_str, false).ok);
+
+        fs::write(&mode_file, "incomplete").unwrap();
+        assert!(!provider.purge_project(&target_repo_str, false).ok);
+
+        // None of the blocked --yes attempts invoked `claude purge --yes`.
+        let log_before = fs::read_to_string(&purge_log).unwrap_or_default();
+        assert!(!log_before.contains("--yes"));
+
+        // When live probe returns completed-only (or []), --yes executes.
+        fs::write(&mode_file, "completed_only").unwrap();
+        let ok_res = provider.purge_project(&target_repo_str, false);
+        assert!(ok_res.ok, "expected purge --yes ok, got: {}", ok_res.detail);
+        let log_after = fs::read_to_string(&purge_log).unwrap();
+        assert!(log_after.contains(&format!("purge --yes {target_repo_str}")));
+    }
+
+    #[test]
+    fn test_claude_session_preview_bounded() {
+        let root = TempDir::new().unwrap();
+        let proj = root.path().join("projects").join("-tmp-prev");
+        fs::create_dir_all(&proj).unwrap();
+
+        let repo = TempDir::new().unwrap();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let jsonl = proj.join("sess-prev.jsonl");
+        let mut f = File::create(&jsonl).unwrap();
+
+        // isMeta user message must be skipped in preview.
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "user",
+                "isMeta": true,
+                "message": { "role": "user", "content": "Caveat: meta injected" }
+            })
+        )
+        .unwrap();
+        // First non-isMeta user message (inside head 256 KiB window).
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "content": "ignore tool result" },
+                        { "type": "text", "text": "First user prompt" }
+                    ]
+                }
+            })
+        )
+        .unwrap();
+        // > 512 KiB oversized line in the middle: both bounded scan and bounded preview must skip it.
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "assistant",
+                "message": { "role": "assistant", "content": "A".repeat(700 * 1024) }
+            })
+        )
+        .unwrap();
+        // Metadata appears AFTER the > 512 KiB line so discovery/purge scan must survive it.
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "system",
+                "sessionId": "sess-prev",
+                "cwd": repo_str,
+                "timestamp": "2026-12-14T12:00:00Z"
+            })
+        )
+        .unwrap();
+        // Padding lines plus > 256 KiB line to exercise bounded tail window.
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "assistant",
+                "message": { "role": "assistant", "content": "B".repeat(300 * 1024) }
+            })
+        )
+        .unwrap();
+        let padding = json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "content": "C".repeat(4000) }
+        })
+        .to_string();
+        for _ in 0..80 {
+            writeln!(f, "{padding}").unwrap();
+        }
+        // Tool-only / thinking-only messages must be skipped.
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "internal reasoning" },
+                        { "type": "tool_use", "name": "Read", "input": {} }
+                    ]
+                }
+            })
+        )
+        .unwrap();
+        // Final user + assistant text blocks.
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "user",
+                "message": { "role": "user", "content": "Follow-up user question" }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "hidden" },
+                        { "type": "text", "text": "Final assistant reply" }
+                    ]
+                }
+            })
+        )
+        .unwrap();
+
+        let provider = ClaudeProvider::with_config(
+            root.path().to_path_buf(),
+            None,
+            Duration::from_secs(5),
+        );
+
+        // Bounded discovery scan skipped >512 KiB line and still extracted sessionId + cwd + title.
+        let disc = provider.discover_sessions(None, &noop_progress);
+        assert_eq!(disc.sessions.len(), 1);
+        assert_eq!(disc.sessions[0].session_id, "sess-prev");
+        assert_eq!(disc.sessions[0].cwd, repo_str);
+        assert_eq!(disc.sessions[0].title, "First user prompt");
+        assert_eq!(
+            resolve_project_purge_target(&proj).as_deref(),
+            Some(repo_str.as_str())
+        );
+
+        // Bounded preview extracts first non-isMeta user + recent turns without OOM.
+        let sess = make_session("sess-prev", Some(jsonl.clone()));
+        let preview = provider.session_preview(&sess, 4);
+        assert_eq!(preview.len(), 4);
+        assert_eq!(preview[0].role, "用户");
+        assert_eq!(preview[0].text, "First user prompt");
+        assert_eq!(preview[2].role, "用户");
+        assert_eq!(preview[2].text, "Follow-up user question");
+        assert_eq!(preview[3].role, "助手");
+        assert_eq!(preview[3].text, "Final assistant reply");
+
+        assert!(provider.session_preview(&sess, 0).is_empty());
+        assert!(provider.session_preview(&make_session("../bad", Some(jsonl)), 4).is_empty());
     }
 }
