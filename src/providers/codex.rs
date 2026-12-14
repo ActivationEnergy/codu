@@ -1,18 +1,21 @@
 use crate::fs_util::{
-    canonical_directory, data_size, human_size, normalize_text, operation_timeout, parse_timestamp,
+    canonical_directory, data_size, for_each_bounded_line, human_size, is_safe_session_id,
+    normalize_text, operation_timeout, parse_timestamp, read_bounded_preview_lines,
     sqlite_free_bytes,
 };
 use crate::models::{
-    ActionResult, DataEntry, DiscoveryResult, ProviderCapabilities, ProviderKind, Session,
-    SessionRuntimeState,
+    ActionResult, DataEntry, DiscoveryResult, PreviewMessage, ProviderCapabilities, ProviderKind,
+    Session, SessionRuntimeState,
 };
-use crate::providers::Provider;
+use crate::providers::{
+    Provider, collect_preview_messages, format_secs, reprobe_timeout, run_noninteractive_command,
+};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -50,6 +53,7 @@ const INJECTED_USER_PREFIXES: &[&str] = &[
 
 const SHARED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_RING_CAP: usize = 100;
+const JSONL_SCAN_MAX_LINE_BYTES: usize = 512 * 1024;
 
 const DATA_DESCRIPTIONS: &[(&str, (&str, &str))] = &[
     (
@@ -169,11 +173,43 @@ fn is_executable(path: &Path) -> bool {
 
 /// Error returned when the local Codex app-server cannot serve a request.
 #[derive(Debug, Clone)]
-struct AppServerError(String);
+struct AppServerError {
+    message: String,
+    rpc_code: Option<i64>,
+}
+
+impl AppServerError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            rpc_code: None,
+        }
+    }
+
+    fn rpc(method: &str, error_obj: &Map<String, Value>) -> Self {
+        let rpc_code = error_obj.get("code").and_then(Value::as_i64);
+        let detail = error_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                serde_json::to_string(error_obj).unwrap_or_else(|_| "unknown error".to_string())
+            });
+        Self {
+            message: format!("{method}: {detail}"),
+            rpc_code,
+        }
+    }
+
+    fn is_method_not_found(&self) -> bool {
+        self.rpc_code == Some(-32601)
+            || self.message.to_ascii_lowercase().contains("method not found")
+    }
+}
 
 impl fmt::Display for AppServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -211,14 +247,14 @@ impl AppServerClient {
         let handshake_deadline = Instant::now() + handshake_timeout;
 
         let stream = UnixStream::connect(socket_path)
-            .map_err(|err| AppServerError(format!("shared WebSocket connection: {err}")))?;
+            .map_err(|err| AppServerError::new(format!("shared WebSocket connection: {err}")))?;
 
         let remaining = Self::remaining_until(handshake_deadline, "shared service handshake timed out")?;
         let _ = stream.set_read_timeout(Some(remaining));
         let _ = stream.set_write_timeout(Some(remaining));
 
         let (ws, _response) = tungstenite::client("ws://localhost/", stream)
-            .map_err(|err| AppServerError(format!("shared WebSocket connection: {err}")))?;
+            .map_err(|err| AppServerError::new(format!("shared WebSocket connection: {err}")))?;
 
         let mut client = Self {
             transport: Transport::WebSocket(Box::new(ws)),
@@ -237,8 +273,8 @@ impl AppServerClient {
 
     #[cfg(not(unix))]
     fn connect_shared(_socket_path: &Path, _timeout: Duration) -> Result<Self, AppServerError> {
-        Err(AppServerError(
-            "shared Unix socket is unavailable on this platform".to_string(),
+        Err(AppServerError::new(
+            "shared Unix socket is unavailable on this platform",
         ))
     }
 
@@ -250,7 +286,7 @@ impl AppServerClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|err| AppServerError(err.to_string()))?;
+            .map_err(|err| AppServerError::new(err.to_string()))?;
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -334,7 +370,7 @@ impl AppServerClient {
     fn remaining_until(deadline: Instant, msg: &str) -> Result<Duration, AppServerError> {
         let now = Instant::now();
         if now >= deadline {
-            Err(AppServerError(msg.to_string()))
+            Err(AppServerError::new(msg))
         } else {
             Ok(deadline.saturating_duration_since(now))
         }
@@ -360,7 +396,7 @@ impl AppServerClient {
 
     fn send(&mut self, message: &Value, write_timeout: Option<Duration>) -> Result<(), AppServerError> {
         let payload = serde_json::to_string(message)
-            .map_err(|err| AppServerError(format!("JSON serialize: {err}")))?;
+            .map_err(|err| AppServerError::new(format!("JSON serialize: {err}")))?;
 
         match &mut self.transport {
             #[cfg(unix)]
@@ -369,15 +405,15 @@ impl AppServerClient {
                     let _ = ws.get_mut().set_write_timeout(Some(dur));
                 }
                 ws.send(Message::Text(payload.into()))
-                    .map_err(|err| AppServerError(format!("WebSocket send: {err}")))
+                    .map_err(|err| AppServerError::new(format!("WebSocket send: {err}")))
             }
             Transport::Stdio { stdin, .. } => {
                 let _ = write_timeout;
                 let Some(pipe) = stdin.as_mut() else {
-                    return Err(AppServerError("app-server stdin is unavailable".to_string()));
+                    return Err(AppServerError::new("app-server stdin is unavailable"));
                 };
                 if let Err(err) = writeln!(pipe, "{payload}").and_then(|()| pipe.flush()) {
-                    return Err(AppServerError(self.failure_message(&err.to_string())));
+                    return Err(AppServerError::new(self.failure_message(&err.to_string())));
                 }
                 Ok(())
             }
@@ -416,7 +452,7 @@ impl AppServerClient {
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return Err(AppServerError(self.failure_message(&format!(
+                return Err(AppServerError::new(self.failure_message(&format!(
                     "{method}: timed out after {} seconds",
                     format_secs(request_timeout)
                 ))));
@@ -430,7 +466,7 @@ impl AppServerClient {
                     match ws.read() {
                         Ok(Message::Text(text)) => {
                             if text.is_empty() {
-                                return Err(AppServerError(format!("{method}: WebSocket closed")));
+                                return Err(AppServerError::new(format!("{method}: WebSocket closed")));
                             }
                             text.to_string()
                         }
@@ -438,10 +474,10 @@ impl AppServerClient {
                             continue;
                         }
                         Ok(Message::Close(_)) => {
-                            return Err(AppServerError(format!("{method}: WebSocket closed")));
+                            return Err(AppServerError::new(format!("{method}: WebSocket closed")));
                         }
                         Ok(Message::Binary(_)) => {
-                            return Err(AppServerError(format!(
+                            return Err(AppServerError::new(format!(
                                 "{method}: expected a WebSocket text message"
                             )));
                         }
@@ -451,7 +487,7 @@ impl AppServerClient {
                                 ErrorKind::WouldBlock | ErrorKind::TimedOut
                             ) =>
                         {
-                            return Err(AppServerError(self.failure_message(&format!(
+                            return Err(AppServerError::new(self.failure_message(&format!(
                                 "{method}: timed out after {} seconds",
                                 format_secs(request_timeout)
                             ))));
@@ -463,10 +499,10 @@ impl AppServerClient {
                         }
                         Err(tungstenite::Error::ConnectionClosed)
                         | Err(tungstenite::Error::AlreadyClosed) => {
-                            return Err(AppServerError(format!("{method}: WebSocket closed")));
+                            return Err(AppServerError::new(format!("{method}: WebSocket closed")));
                         }
                         Err(err) => {
-                            return Err(AppServerError(format!(
+                            return Err(AppServerError::new(format!(
                                 "{method}: WebSocket receive: {err}"
                             )));
                         }
@@ -475,12 +511,12 @@ impl AppServerClient {
                 Transport::Stdio { stdout_rx, .. } => match stdout_rx.recv_timeout(remaining) {
                     Ok(Some(line)) => line,
                     Ok(None) | Err(RecvTimeoutError::Disconnected) => {
-                        return Err(AppServerError(
+                        return Err(AppServerError::new(
                             self.failure_message(&format!("{method}: app-server exited")),
                         ));
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        return Err(AppServerError(self.failure_message(&format!(
+                        return Err(AppServerError::new(self.failure_message(&format!(
                             "{method}: timed out after {} seconds",
                             format_secs(request_timeout)
                         ))));
@@ -495,19 +531,12 @@ impl AppServerClient {
                 continue;
             }
             if let Some(Value::Object(error_obj)) = message.get("error") {
-                let detail = error_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| {
-                        serde_json::to_string(error_obj).unwrap_or_else(|_| "unknown error".to_string())
-                    });
-                return Err(AppServerError(format!("{method}: {detail}")));
+                return Err(AppServerError::rpc(method, error_obj));
             }
             if let Some(Value::Object(result)) = message.get("result") {
                 return Ok(result.clone());
             }
-            return Err(AppServerError(format!("{method}: invalid response")));
+            return Err(AppServerError::new(format!("{method}: invalid response")));
         }
     }
 
@@ -591,12 +620,16 @@ impl Drop for AppServerClient {
     }
 }
 
-fn format_secs(dur: Duration) -> String {
-    let secs = dur.as_secs_f64();
-    if (secs - secs.round()).abs() < 1e-6 {
-        format!("{}", secs.round() as u64)
+/// Map Codex thread `state` + raw `status` into conservative normalized `SessionRuntimeState`.
+fn map_codex_runtime_state(state: &str, status: &str, is_shared: bool) -> SessionRuntimeState {
+    if status == "active" || status.starts_with("active:") {
+        SessionRuntimeState::Running
+    } else if state == "archived" {
+        SessionRuntimeState::Archived
+    } else if is_shared && status == "idle" {
+        SessionRuntimeState::Idle
     } else {
-        format!("{secs:.2}")
+        SessionRuntimeState::Unknown
     }
 }
 
@@ -621,9 +654,13 @@ fn status_name(value: Option<&Value>) -> String {
 }
 
 /// Convert one app-server thread summary JSON object into a `Session`.
-fn session_from_thread(thread: &Map<String, Value>, state: &str) -> Option<Session> {
+fn session_from_thread(
+    thread: &Map<String, Value>,
+    state: &str,
+    is_shared: bool,
+) -> Option<Session> {
     let session_id = thread.get("id").and_then(Value::as_str)?;
-    if session_id.is_empty() {
+    if !is_safe_session_id(session_id) {
         return None;
     }
     let cwd = thread.get("cwd").and_then(Value::as_str)?;
@@ -656,13 +693,15 @@ fn session_from_thread(thread: &Map<String, Value>, state: &str) -> Option<Sessi
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
     let title = name.or(preview).unwrap_or("（无名称或简介）");
+    let status = status_name(thread.get("status"));
+    let runtime_state = map_codex_runtime_state(state, &status, is_shared);
 
     Some(Session {
         source: ProviderKind::Codex,
         updated,
         state: state.to_string(),
-        status: status_name(thread.get("status")),
-        runtime_state: SessionRuntimeState::Unknown,
+        status,
+        runtime_state,
         can_resume: true,
         has_official_delete: true,
         has_local_delete: false,
@@ -680,6 +719,7 @@ fn list_app_server_pages(
     client: &mut AppServerClient,
     state: &str,
     directory: Option<&Path>,
+    is_shared: bool,
     progress: &dyn Fn(String),
 ) -> Result<Vec<Session>, AppServerError> {
     let mut sessions = Vec::new();
@@ -720,14 +760,14 @@ fn list_app_server_pages(
 
         let result = client.request("thread/list", Value::Object(params), None)?;
         let Some(Value::Array(data)) = result.get("data") else {
-            return Err(AppServerError(
-                "thread/list: response is missing data".to_string(),
+            return Err(AppServerError::new(
+                "thread/list: response is missing data",
             ));
         };
 
         for value in data {
             if let Value::Object(thread) = value
-                && let Some(session) = session_from_thread(thread, state)
+                && let Some(session) = session_from_thread(thread, state, is_shared)
             {
                 sessions.push(session);
             }
@@ -751,16 +791,28 @@ fn is_injected_context(text: &str) -> bool {
         || stripped.contains("Side conversation boundary.")
 }
 
-fn message_text(payload: &Map<String, Value>) -> String {
-    let Some(Value::Array(content)) = payload.get("content") else {
+fn extract_message_text(payload: &Map<String, Value>, allow_output_text: bool) -> String {
+    let Some(content_val) = payload.get("content") else {
         return String::new();
+    };
+    let Some(content) = content_val.as_array() else {
+        return content_val
+            .as_str()
+            .map(normalize_text)
+            .unwrap_or_default();
     };
     let mut parts = Vec::new();
     for part in content {
         let Some(obj) = part.as_object() else {
             continue;
         };
-        if obj.get("type").and_then(Value::as_str) != Some("input_text") {
+        let part_type = obj.get("type").and_then(Value::as_str);
+        let accepted = match part_type {
+            Some("input_text") | Some("text") => true,
+            Some("output_text") => allow_output_text,
+            _ => false,
+        };
+        if !accepted {
             continue;
         }
         if let Some(text) = obj.get("text").and_then(Value::as_str) {
@@ -770,27 +822,56 @@ fn message_text(payload: &Map<String, Value>) -> String {
     normalize_text(&parts.join("\n"))
 }
 
+fn parse_codex_preview_line(raw: &[u8]) -> Option<PreviewMessage> {
+    let Value::Object(item) = serde_json::from_slice::<Value>(raw).ok()? else {
+        return None;
+    };
+    if item.get("type").and_then(Value::as_str) != Some("response_item") {
+        return None;
+    }
+    let Value::Object(payload) = item.get("payload")? else {
+        return None;
+    };
+    if payload.get("type").and_then(Value::as_str) != Some("message") {
+        return None;
+    }
+    match payload.get("role").and_then(Value::as_str)? {
+        "user" => {
+            let text = extract_message_text(payload, false);
+            if is_injected_context(&text) {
+                None
+            } else {
+                Some(PreviewMessage {
+                    role: "用户".to_string(),
+                    text,
+                })
+            }
+        }
+        "assistant" => {
+            let text = extract_message_text(payload, true);
+            if text.is_empty() {
+                None
+            } else {
+                Some(PreviewMessage {
+                    role: "助手".to_string(),
+                    text,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
 type ParsedSessionJsonl = (Option<Map<String, Value>>, Option<String>, Option<DateTime<Utc>>);
 
 fn read_session_jsonl(path: &Path) -> ParsedSessionJsonl {
-    let Ok(file) = File::open(path) else {
-        return (None, None, None);
-    };
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
     let mut meta: Option<Map<String, Value>> = None;
     let mut intro: Option<String> = None;
     let mut latest: Option<DateTime<Utc>> = None;
 
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let Ok(Value::Object(item)) = serde_json::from_str::<Value>(&line) else {
-            continue;
+    let res = for_each_bounded_line(path, JSONL_SCAN_MAX_LINE_BYTES, |raw| {
+        let Ok(Value::Object(item)) = serde_json::from_slice::<Value>(raw) else {
+            return true;
         };
 
         if let Some(ts) = item
@@ -803,7 +884,7 @@ fn read_session_jsonl(path: &Path) -> ParsedSessionJsonl {
         }
 
         let Some(Value::Object(payload)) = item.get("payload") else {
-            continue;
+            return true;
         };
 
         let item_type = item.get("type").and_then(Value::as_str);
@@ -817,7 +898,7 @@ fn read_session_jsonl(path: &Path) -> ParsedSessionJsonl {
                 latest = Some(ts);
             }
             meta = Some(payload.clone());
-            continue;
+            return true;
         }
 
         if intro.is_none()
@@ -825,11 +906,16 @@ fn read_session_jsonl(path: &Path) -> ParsedSessionJsonl {
             && payload.get("type").and_then(Value::as_str) == Some("message")
             && payload.get("role").and_then(Value::as_str) == Some("user")
         {
-            let text = message_text(payload);
+            let text = extract_message_text(payload, false);
             if !is_injected_context(&text) {
                 intro = Some(text);
             }
         }
+        true
+    });
+
+    if res.is_err() {
+        return (None, None, None);
     }
 
     (meta, intro, latest)
@@ -838,31 +924,22 @@ fn read_session_jsonl(path: &Path) -> ParsedSessionJsonl {
 fn load_session_index(root: &Path) -> HashMap<String, String> {
     let mut titles = HashMap::new();
     let path = root.join("session_index.jsonl");
-    let Ok(file) = File::open(path) else {
-        return titles;
-    };
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let Ok(Value::Object(item)) = serde_json::from_str::<Value>(&line) else {
-            continue;
+    let _ = for_each_bounded_line(&path, JSONL_SCAN_MAX_LINE_BYTES, |raw| {
+        let Ok(Value::Object(item)) = serde_json::from_slice::<Value>(raw) else {
+            return true;
         };
         if let (Some(session_id), Some(title)) = (
             item.get("id").and_then(Value::as_str),
             item.get("thread_name").and_then(Value::as_str),
-        ) {
+        ) && is_safe_session_id(session_id)
+        {
             let normalized = normalize_text(title);
             if !normalized.is_empty() {
                 titles.insert(session_id.to_string(), normalized);
             }
         }
-    }
+        true
+    });
     titles
 }
 
@@ -1068,11 +1145,12 @@ impl CodexProvider {
         &self,
         client: &mut AppServerClient,
         directory: Option<&Path>,
+        is_shared: bool,
         progress: &dyn Fn(String),
     ) -> Result<Vec<Session>, AppServerError> {
         let mut rows: HashMap<String, Session> = HashMap::new();
         for state in ["active", "archived"] {
-            for session in list_app_server_pages(client, state, directory, progress)? {
+            for session in list_app_server_pages(client, state, directory, is_shared, progress)? {
                 let replace = rows
                     .get(&session.session_id)
                     .is_none_or(|existing| session.updated > existing.updated);
@@ -1112,7 +1190,7 @@ impl CodexProvider {
                 let Some(session_id) = meta
                     .get("id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| is_safe_session_id(s))
                 else {
                     continue;
                 };
@@ -1141,13 +1219,15 @@ impl CodexProvider {
                     .cloned()
                     .or(intro)
                     .unwrap_or_else(|| "（无名称或简介）".to_string());
+                let status = "unknown".to_string();
+                let runtime_state = map_codex_runtime_state(state, &status, false);
 
                 let candidate = Session {
                     source: ProviderKind::Codex,
                     updated,
                     state: state.to_string(),
-                    status: "unknown".to_string(),
-                    runtime_state: SessionRuntimeState::Unknown,
+                    status,
+                    runtime_state,
                     can_resume: true,
                     has_official_delete: true,
                     has_local_delete: false,
@@ -1178,80 +1258,22 @@ impl CodexProvider {
         let Some(ref bin) = self.bin else {
             return ActionResult::err("找不到 codex 命令");
         };
-
-        let mut child = match Command::new(bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(err) => {
-                return ActionResult::err(err.to_string());
-            }
+        let out = match run_noninteractive_command(bin, args, self.timeout) {
+            Ok(out) => out,
+            Err(err) => return ActionResult::err(err),
         };
 
-        let stdout_handle = child.stdout.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).into_owned()
-            })
-        });
-        let stderr_handle = child.stderr.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).into_owned()
-            })
-        });
-
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return ActionResult::err(err.to_string());
-                }
-            }
-        };
-
-        let stdout = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-
-        let Some(exit_status) = status else {
-            return ActionResult::err(format!("Codex 操作在 {} 秒后超时", format_secs(self.timeout)));
-        };
-
-        let output = if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
+        let output = if !out.stderr.trim().is_empty() {
+            out.stderr.trim().to_string()
         } else {
-            stdout.trim().to_string()
+            out.stdout.trim().to_string()
         };
 
-        if exit_status.success() {
+        if out.success {
             ActionResult::ok(output)
         } else {
             let detail = if output.is_empty() {
-                format!(
-                    "codex 返回状态码 {}",
-                    exit_status.code().unwrap_or(-1)
-                )
+                format!("codex 返回状态码 {}", out.exit_code.unwrap_or(-1))
             } else {
                 output
             };
@@ -1296,7 +1318,7 @@ impl Provider for CodexProvider {
         progress("正在连接已有的 Codex 服务".to_string());
         let socket_path = self.shared_socket_path();
         match AppServerClient::connect_shared(&socket_path, self.timeout) {
-            Ok(mut client) => match self.query_app_server(&mut client, dir_ref, progress) {
+            Ok(mut client) => match self.query_app_server(&mut client, dir_ref, true, progress) {
                 Ok(sessions) => {
                     client.close(true);
                     return DiscoveryResult {
@@ -1316,7 +1338,7 @@ impl Provider for CodexProvider {
         if let Some(ref bin) = self.bin {
             progress("共享连接不可用，正在启动独立 Codex 服务".to_string());
             match AppServerClient::connect_stdio(bin, self.timeout) {
-                Ok(mut client) => match self.query_app_server(&mut client, dir_ref, progress) {
+                Ok(mut client) => match self.query_app_server(&mut client, dir_ref, false, progress) {
                     Ok(sessions) => {
                         client.close(true);
                         return DiscoveryResult {
@@ -1344,6 +1366,13 @@ impl Provider for CodexProvider {
     }
 
     fn delete_session(&self, session: &Session, _allow_local_delete: bool) -> ActionResult {
+        if !is_safe_session_id(&session.session_id) {
+            return ActionResult::err("会话 ID 包含非法字符，拒绝删除");
+        }
+        if session.runtime_state == SessionRuntimeState::Running {
+            return ActionResult::err("会话正在运行，默认禁止删除");
+        }
+
         let socket_path = self.shared_socket_path();
         let mut client = match AppServerClient::connect_shared(&socket_path, self.timeout) {
             Ok(client) => client,
@@ -1352,6 +1381,32 @@ impl Provider for CodexProvider {
                 return self.run_codex_action(&["delete", "--force", &session.session_id]);
             }
         };
+
+        // Pre-delete live status check on the shared socket before sending `thread/delete`.
+        let read_params = json!({
+            "threadId": session.session_id,
+            "includeTurns": false,
+        });
+        match client.request("thread/read", read_params, Some(reprobe_timeout(self.timeout))) {
+            Ok(result) => {
+                let status_val = result
+                    .get("thread")
+                    .and_then(|t| t.get("status"))
+                    .or_else(|| result.get("status"));
+                let live_status = status_name(status_val);
+                if live_status == "active" || live_status.starts_with("active:") {
+                    client.close(true);
+                    return ActionResult::err("会话正在运行，已中止删除");
+                }
+            }
+            Err(err) if err.is_method_not_found() => {
+                // Older app-server without `thread/read`; proceed to `thread/delete`.
+            }
+            Err(err) => {
+                client.close(false);
+                return ActionResult::err(normalize_text(&err.to_string()));
+            }
+        }
 
         // Once connected and initialized, send `thread/delete` and NEVER retry via another
         // server or CLI path (even on timeout or rejection).
@@ -1369,6 +1424,12 @@ impl Provider for CodexProvider {
     }
 
     fn toggle_archive(&self, session: &Session) -> ActionResult {
+        if !is_safe_session_id(&session.session_id) {
+            return ActionResult::err("会话 ID 包含非法字符，拒绝归档");
+        }
+        if session.runtime_state == SessionRuntimeState::Running {
+            return ActionResult::err("会话正在运行，默认禁止归档");
+        }
         let action = if session.state == "archived" {
             "unarchive"
         } else {
@@ -1378,6 +1439,9 @@ impl Provider for CodexProvider {
     }
 
     fn resume_command(&self, session: &Session) -> Result<Vec<String>, String> {
+        if !is_safe_session_id(&session.session_id) {
+            return Err("会话 ID 包含非法字符，拒绝恢复".to_string());
+        }
         let Some(ref bin) = self.bin else {
             return Err("找不到 codex 命令".to_string());
         };
@@ -1386,6 +1450,19 @@ impl Provider for CodexProvider {
             "resume".to_string(),
             session.session_id.clone(),
         ])
+    }
+
+    fn session_preview(&self, session: &Session, max_messages: usize) -> Vec<PreviewMessage> {
+        if max_messages == 0 || !is_safe_session_id(&session.session_id) {
+            return Vec::new();
+        }
+        let Some(ref path) = session.path else {
+            return Vec::new();
+        };
+        let Ok(lines) = read_bounded_preview_lines(path) else {
+            return Vec::new();
+        };
+        collect_preview_messages(lines, max_messages, parse_codex_preview_line)
     }
 
     fn list_data_entries(&self, directory: &Path) -> std::io::Result<Vec<DataEntry>> {
@@ -1769,11 +1846,12 @@ for raw in sys.stdin:
 
         let listener = UnixListener::bind(&sock_path).unwrap();
         let server_thread = thread::spawn(move || {
-            // Handle 3 connections:
+            // Handle 4 connections:
             // 1) discover_sessions -> thread/list (active + archived)
-            // 2) delete_session("ws-ok") -> thread/delete returns ok
-            // 3) delete_session("ws-reject") -> thread/delete returns JSON-RPC error
-            for _ in 0..3 {
+            // 2) delete_session("ws-ok") -> thread/read (idle) -> thread/delete returns ok
+            // 3) delete_session("ws-reject") -> thread/read (idle) -> thread/delete returns JSON-RPC error
+            // 4) delete_session("ws-timeout") -> thread/read (idle) -> thread/delete delays past timeout
+            for _ in 0..4 {
                 let (stream, _) = listener.accept().unwrap();
                 let mut ws = tungstenite::accept(stream).unwrap();
                 while let Ok(msg) = ws.read() {
@@ -1805,10 +1883,31 @@ for raw in sys.stdin:
                                     "updatedAt": 1733450000,
                                     "path": null,
                                     "name": "Shared WS Thread",
-                                    "status": {"type": "active"}
+                                    "status": {"type": "idle"}
                                 }])
                             };
                             Some(json!({"id": id, "result": {"data": data, "nextCursor": null}}))
+                        }
+                        "thread/read" => {
+                            let params = req.get("params").and_then(Value::as_object).unwrap();
+                            assert_eq!(
+                                params.get("includeTurns").and_then(Value::as_bool),
+                                Some(false),
+                                "thread/read must pass includeTurns: false"
+                            );
+                            let thread_id = params
+                                .get("threadId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            Some(json!({
+                                "id": id,
+                                "result": {
+                                    "thread": {
+                                        "id": thread_id,
+                                        "status": {"type": "idle"}
+                                    }
+                                }
+                            }))
                         }
                         "thread/delete" => {
                             let thread_id = req
@@ -1818,6 +1917,9 @@ for raw in sys.stdin:
                                 .unwrap_or("");
                             if thread_id == "ws-ok" {
                                 Some(json!({"id": id, "result": {}}))
+                            } else if thread_id == "ws-timeout" {
+                                thread::sleep(Duration::from_millis(600));
+                                None
                             } else {
                                 Some(json!({
                                     "id": id,
@@ -1837,7 +1939,7 @@ for raw in sys.stdin:
 
         let provider = CodexProvider::with_config(
             root.path().to_path_buf(),
-            Some(fake_cli),
+            Some(fake_cli.clone()),
             Duration::from_secs(5),
         );
 
@@ -1846,9 +1948,10 @@ for raw in sys.stdin:
         assert!(disc.fallback_note.is_none());
         assert_eq!(disc.sessions.len(), 1);
         assert_eq!(disc.sessions[0].session_id, "ws-ok");
-        assert_eq!(disc.sessions[0].status, "active");
+        assert_eq!(disc.sessions[0].status, "idle");
+        assert_eq!(disc.sessions[0].runtime_state, SessionRuntimeState::Idle);
 
-        // 2. Delete via shared WebSocket (succeeds).
+        // 2. Delete via shared WebSocket (succeeds via thread/read -> thread/delete).
         let ok_res = provider.delete_session(&disc.sessions[0], false);
         assert!(ok_res.ok, "expected shared delete ok, got: {:?}", ok_res);
         assert!(!sentinel_file.exists());
@@ -1866,6 +1969,21 @@ for raw in sys.stdin:
         assert!(
             !sentinel_file.exists(),
             "CLI fallback must NOT be invoked after thread/delete was sent"
+        );
+
+        // 4. Timeout after thread/delete -> MUST NOT fall back to CLI `codex delete`.
+        let fast_timeout_provider = CodexProvider::with_config(
+            root.path().to_path_buf(),
+            Some(fake_cli),
+            Duration::from_millis(250),
+        );
+        let mut timeout_session = disc.sessions[0].clone();
+        timeout_session.session_id = "ws-timeout".to_string();
+        let timeout_res = fast_timeout_provider.delete_session(&timeout_session, false);
+        assert!(!timeout_res.ok);
+        assert!(
+            !sentinel_file.exists(),
+            "CLI fallback must NOT be invoked after thread/delete timed out"
         );
 
         server_thread.join().unwrap();
@@ -1918,6 +2036,660 @@ for raw in sys.stdin:
             advice[1].contains("约 16.0K"),
             "expected SQLite freelist advice '约 16.0K', got: {}",
             advice[1]
+        );
+    }
+
+    #[test]
+    fn test_codex_conservative_runtime_state_mapping() {
+        // 1) Shared app-server mapping
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixListener;
+
+            let root = tempfile::Builder::new()
+                .prefix("cs")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let sock_dir = root.path().join("app-server-control");
+            fs::create_dir_all(&sock_dir).unwrap();
+            let sock_path = sock_dir.join("app-server-control.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                while let Ok(msg) = ws.read() {
+                    let Message::Text(text) = msg else {
+                        if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                        continue;
+                    };
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = req.get("id").cloned();
+                    let resp = match method {
+                        "initialize" => Some(json!({"id": id, "result": {"ok": true}})),
+                        "initialized" => None,
+                        "thread/list" => {
+                            let archived = req
+                                .get("params")
+                                .and_then(|p| p.get("archived"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let data = if archived {
+                                json!([
+                                    {
+                                        "id": "s-archived",
+                                        "cwd": "/repo/a",
+                                        "updatedAt": 1733450001,
+                                        "path": null,
+                                        "name": "Archived",
+                                        "status": {"type": "notLoaded"}
+                                    }
+                                ])
+                            } else {
+                                json!([
+                                    {
+                                        "id": "s-active",
+                                        "cwd": "/repo/a",
+                                        "updatedAt": 1733450006,
+                                        "path": null,
+                                        "name": "Active",
+                                        "status": {"type": "active"}
+                                    },
+                                    {
+                                        "id": "s-approval",
+                                        "cwd": "/repo/a",
+                                        "updatedAt": 1733450005,
+                                        "path": null,
+                                        "name": "Approval",
+                                        "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}
+                                    },
+                                    {
+                                        "id": "s-idle",
+                                        "cwd": "/repo/a",
+                                        "updatedAt": 1733450004,
+                                        "path": null,
+                                        "name": "Idle",
+                                        "status": {"type": "idle"}
+                                    },
+                                    {
+                                        "id": "s-not-loaded",
+                                        "cwd": "/repo/a",
+                                        "updatedAt": 1733450003,
+                                        "path": null,
+                                        "name": "NotLoaded",
+                                        "status": {"type": "notLoaded"}
+                                    },
+                                    {
+                                        "id": "s-sys-err",
+                                        "cwd": "/repo/a",
+                                        "updatedAt": 1733450002,
+                                        "path": null,
+                                        "name": "SysErr",
+                                        "status": {"type": "systemError"}
+                                    },
+                                    {
+                                        "id": "--bad-ws",
+                                        "cwd": "/repo/a",
+                                        "updatedAt": 1733450000,
+                                        "path": null,
+                                        "name": "Unsafe",
+                                        "status": {"type": "idle"}
+                                    }
+                                ])
+                            };
+                            Some(json!({"id": id, "result": {"data": data, "nextCursor": null}}))
+                        }
+                        _ => None,
+                    };
+                    if let Some(reply) = resp {
+                        let _ = ws.send(Message::Text(reply.to_string().into()));
+                    }
+                }
+            });
+
+            let provider =
+                CodexProvider::with_config(root.path().to_path_buf(), None, Duration::from_secs(5));
+            let disc = provider.discover_sessions(None, &noop_progress);
+            assert!(disc.fallback_note.is_none());
+            let by_id: HashMap<&str, &Session> = disc
+                .sessions
+                .iter()
+                .map(|s| (s.session_id.as_str(), s))
+                .collect();
+            assert!(!by_id.contains_key("--bad-ws"));
+            assert_eq!(by_id["s-active"].runtime_state, SessionRuntimeState::Running);
+            assert_eq!(
+                by_id["s-approval"].runtime_state,
+                SessionRuntimeState::Running
+            );
+            assert_eq!(by_id["s-idle"].runtime_state, SessionRuntimeState::Idle);
+            assert_eq!(
+                by_id["s-not-loaded"].runtime_state,
+                SessionRuntimeState::Unknown
+            );
+            assert_eq!(
+                by_id["s-sys-err"].runtime_state,
+                SessionRuntimeState::Unknown
+            );
+            assert_eq!(
+                by_id["s-archived"].runtime_state,
+                SessionRuntimeState::Archived
+            );
+            for s in &disc.sessions {
+                assert!(s.can_resume);
+                assert!(s.has_official_delete);
+                assert!(!s.has_local_delete);
+            }
+            server.join().unwrap();
+        }
+
+        // 2) Temporary stdio app-server mapping (idle -> Unknown)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = TempDir::new().unwrap();
+            let script_path = dir.path().join("fake-codex-stdio.py");
+            fs::write(
+                &script_path,
+                r#"#!/usr/bin/env python3
+import json, sys
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"id": req_id, "result": {"ok": True}}) + "\n")
+        sys.stdout.flush()
+    elif method == "initialized":
+        continue
+    elif method == "thread/list":
+        archived = msg.get("params", {}).get("archived", False)
+        if archived:
+            data = [{
+                "id": "t-archived",
+                "cwd": "/repo/b",
+                "updatedAt": 1733450101,
+                "path": None,
+                "name": "Archived",
+                "status": {"type": "idle"},
+            }]
+        else:
+            data = [
+                {
+                    "id": "t-active",
+                    "cwd": "/repo/b",
+                    "updatedAt": 1733450105,
+                    "path": None,
+                    "name": "Active",
+                    "status": {"type": "active"},
+                },
+                {
+                    "id": "t-idle",
+                    "cwd": "/repo/b",
+                    "updatedAt": 1733450104,
+                    "path": None,
+                    "name": "Idle",
+                    "status": {"type": "idle"},
+                },
+                {
+                    "id": "t-not-loaded",
+                    "cwd": "/repo/b",
+                    "updatedAt": 1733450103,
+                    "path": None,
+                    "name": "NotLoaded",
+                    "status": {"type": "notLoaded"},
+                },
+                {
+                    "id": "t-sys-err",
+                    "cwd": "/repo/b",
+                    "updatedAt": 1733450102,
+                    "path": None,
+                    "name": "SysErr",
+                    "status": {"type": "systemError"},
+                },
+            ]
+        sys.stdout.write(json.dumps({"id": req_id, "result": {"data": data, "nextCursor": None}}) + "\n")
+        sys.stdout.flush()
+"#,
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).unwrap();
+
+            let provider = CodexProvider::with_config(
+                dir.path().to_path_buf(),
+                Some(script_path),
+                Duration::from_secs(5),
+            );
+            let disc = provider.discover_sessions(None, &noop_progress);
+            assert!(disc.fallback_note.is_none());
+            let by_id: HashMap<&str, &Session> = disc
+                .sessions
+                .iter()
+                .map(|s| (s.session_id.as_str(), s))
+                .collect();
+            assert_eq!(by_id["t-active"].runtime_state, SessionRuntimeState::Running);
+            assert_eq!(by_id["t-idle"].runtime_state, SessionRuntimeState::Unknown);
+            assert_eq!(
+                by_id["t-not-loaded"].runtime_state,
+                SessionRuntimeState::Unknown
+            );
+            assert_eq!(
+                by_id["t-sys-err"].runtime_state,
+                SessionRuntimeState::Unknown
+            );
+            assert_eq!(
+                by_id["t-archived"].runtime_state,
+                SessionRuntimeState::Archived
+            );
+        }
+
+        // 3) Local JSONL fallback: active -> Unknown, archived -> Archived, rejects unsafe IDs,
+        //    and skips > 512 KiB lines without OOM.
+        let local_root = TempDir::new().unwrap();
+        let active_dir = local_root.path().join("sessions/2026/12/14");
+        let archived_dir = local_root.path().join("archived_sessions");
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&archived_dir).unwrap();
+
+        let huge_line = format!(
+            "{{\"timestamp\":\"2026-12-14T01:01:00Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"tool_output\",\"data\":\"{}\"}}}}",
+            "a".repeat(600 * 1024)
+        );
+        let active_jsonl = [
+            json!({
+                "timestamp": "2026-12-14T01:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": "local-active", "cwd": "/repo/c", "timestamp": "2026-12-14T01:00:00Z"}
+            })
+            .to_string(),
+            huge_line,
+            json!({
+                "timestamp": "2026-12-14T01:02:00Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Prompt after huge line"}]
+                }
+            })
+            .to_string(),
+        ];
+        fs::write(active_dir.join("ok.jsonl"), active_jsonl.join("\n") + "\n").unwrap();
+
+        for (fname, bad_id) in [("bad1.jsonl", "--bad"), ("bad2.jsonl", "../escape")] {
+            let content = json!({
+                "timestamp": "2026-12-14T01:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": bad_id, "cwd": "/repo/c", "timestamp": "2026-12-14T01:00:00Z"}
+            })
+            .to_string();
+            fs::write(active_dir.join(fname), content + "\n").unwrap();
+        }
+
+        fs::write(
+            archived_dir.join("arch.jsonl"),
+            json!({
+                "timestamp": "2026-12-14T02:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": "local-archived", "cwd": "/repo/c", "timestamp": "2026-12-14T02:00:00Z"}
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let local_provider =
+            CodexProvider::with_config(local_root.path().to_path_buf(), None, Duration::from_secs(5));
+        let local_disc = local_provider.discover_sessions(None, &noop_progress);
+        assert!(local_disc.fallback_note.is_some());
+        assert_eq!(local_disc.sessions.len(), 2);
+        let local_map: HashMap<&str, &Session> = local_disc
+            .sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s))
+            .collect();
+        assert!(!local_map.contains_key("--bad"));
+        assert!(!local_map.contains_key("../escape"));
+        assert_eq!(
+            local_map["local-active"].runtime_state,
+            SessionRuntimeState::Unknown
+        );
+        assert_eq!(local_map["local-active"].title, "Prompt after huge line");
+        assert_eq!(
+            local_map["local-archived"].runtime_state,
+            SessionRuntimeState::Archived
+        );
+        assert!(local_map["local-active"].can_resume);
+        assert!(local_map["local-active"].has_official_delete);
+        assert!(!local_map["local-active"].has_local_delete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_delete_blocks_running_and_toctou_thread_read() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = tempfile::Builder::new()
+            .prefix("cd")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_dir = root.path().join("app-server-control");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("app-server-control.sock");
+
+        let sentinel_file = root.path().join("cli_called.txt");
+        let fake_cli = root.path().join("fake-codex.sh");
+        fs::write(
+            &fake_cli,
+            format!(
+                "#!/bin/sh\necho \"$@\" > \"{}\"\nexit 0\n",
+                sentinel_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_cli, perms).unwrap();
+
+        let active_abort_sent_delete = Arc::new(AtomicBool::new(false));
+        let active_abort_flag = Arc::clone(&active_abort_sent_delete);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = thread::spawn(move || {
+            // 3 socket connections:
+            // 1) thread/read returns active -> must abort before thread/delete
+            // 2) thread/read returns -32601 -> proceeds to thread/delete -> ok
+            // 3) thread/read returns "method not found" -> proceeds to thread/delete -> ok
+            for conn_idx in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                while let Ok(msg) = ws.read() {
+                    let Message::Text(text) = msg else {
+                        if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                        continue;
+                    };
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = req.get("id").cloned();
+
+                    let resp = match method {
+                        "initialize" => Some(json!({"id": id, "result": {"ok": true}})),
+                        "initialized" => None,
+                        "thread/read" => match conn_idx {
+                            0 => Some(json!({
+                                "id": id,
+                                "result": {"thread": {"id": "sess-now-active", "status": {"type": "active"}}}
+                            })),
+                            1 => Some(json!({
+                                "id": id,
+                                "error": {"code": -32601, "message": "not implemented"}
+                            })),
+                            _ => Some(json!({
+                                "id": id,
+                                "error": {"message": "Method not found"}
+                            })),
+                        },
+                        "thread/delete" => {
+                            if conn_idx == 0 {
+                                active_abort_flag.store(true, Ordering::SeqCst);
+                            }
+                            Some(json!({"id": id, "result": {}}))
+                        }
+                        _ => Some(json!({"id": id, "error": {"message": "unexpected"}})),
+                    };
+
+                    if let Some(reply) = resp {
+                        let _ = ws.send(Message::Text(reply.to_string().into()));
+                    }
+                }
+            }
+        });
+
+        let provider = CodexProvider::with_config(
+            root.path().to_path_buf(),
+            Some(fake_cli),
+            Duration::from_secs(5),
+        );
+
+        let make_sess = |id: &str, runtime_state: SessionRuntimeState| Session {
+            source: ProviderKind::Codex,
+            updated: DateTime::<Utc>::from_timestamp(1733450000, 0).unwrap(),
+            state: "active".to_string(),
+            status: "idle".to_string(),
+            runtime_state,
+            can_resume: true,
+            has_official_delete: true,
+            has_local_delete: false,
+            is_current_dir: false,
+            session_id: id.to_string(),
+            size_bytes: None,
+            size_error: None,
+            title: "t".to_string(),
+            cwd: "/repo".to_string(),
+            path: None,
+        };
+
+        // 1) Running session rejected immediately without socket or CLI call.
+        let running = make_sess("sess-running", SessionRuntimeState::Running);
+        assert!(!provider.delete_session(&running, false).ok);
+        assert!(!provider.toggle_archive(&running).ok);
+        assert!(!sentinel_file.exists());
+
+        // 2) Unsafe session IDs rejected immediately across all actions.
+        for bad_id in ["--bad", "../escape"] {
+            let bad = make_sess(bad_id, SessionRuntimeState::Idle);
+            assert!(!provider.delete_session(&bad, false).ok);
+            assert!(!provider.toggle_archive(&bad).ok);
+            assert!(provider.resume_command(&bad).is_err());
+            assert!(provider.session_preview(&bad, 6).is_empty());
+        }
+        assert!(!sentinel_file.exists());
+
+        // 3) Conn 0: thread/read reports active -> abort BEFORE thread/delete.
+        let toctou_active = make_sess("sess-now-active", SessionRuntimeState::Idle);
+        let aborted = provider.delete_session(&toctou_active, false);
+        assert!(!aborted.ok);
+        assert!(!active_abort_sent_delete.load(Ordering::SeqCst));
+        assert!(!sentinel_file.exists());
+
+        // 4) Conn 1: thread/read returns -32601 -> proceeds to thread/delete.
+        let old_server_1 = make_sess("sess-old-1", SessionRuntimeState::Idle);
+        let ok_1 = provider.delete_session(&old_server_1, false);
+        assert!(ok_1.ok, "expected -32601 fallback to thread/delete: {ok_1:?}");
+
+        // 5) Conn 2: thread/read returns "Method not found" -> proceeds to thread/delete.
+        let old_server_2 = make_sess("sess-old-2", SessionRuntimeState::Idle);
+        let ok_2 = provider.delete_session(&old_server_2, false);
+        assert!(ok_2.ok, "expected method-not-found fallback to thread/delete: {ok_2:?}");
+        assert!(!sentinel_file.exists());
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_codex_session_preview_bounded_and_filters_injected() {
+        use crate::models::PreviewMessage;
+
+        let dir = TempDir::new().unwrap();
+        let make_msg = |role: &str, content_type: &str, text: &str| -> String {
+            json!({
+                "timestamp": "2026-12-14T01:00:00Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "content": [{"type": content_type, "text": text}]
+                }
+            })
+            .to_string()
+        };
+
+        // 1) Large (> 700 KiB) JSONL with injected prefix, first user prompt, oversized 300 KiB line,
+        //    and recent user/assistant turns.
+        let large_path = dir.path().join("large.jsonl");
+        let mut lines = Vec::new();
+        lines.push(
+            json!({
+                "timestamp": "2026-12-14T01:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": "prev-large", "cwd": "/repo/p"}
+            })
+            .to_string(),
+        );
+        lines.push(make_msg(
+            "user",
+            "input_text",
+            "# AGENTS.md injected instructions",
+        ));
+        lines.push(make_msg(
+            "user",
+            "input_text",
+            "<environment_context>pwd</environment_context>",
+        ));
+        lines.push(make_msg("user", "input_text", "First real user prompt"));
+        // Pad past 256 KiB head window using middle turns + filler events
+        let filler = json!({
+            "timestamp": "2026-12-14T01:00:01Z",
+            "type": "response_item",
+            "payload": {"type": "reasoning", "summary": "x".repeat(4000)}
+        })
+        .to_string();
+        for _ in 0..115 {
+            lines.push(filler.clone());
+        }
+        // Oversized 300 KiB line in the tail region (> 256 KiB preview line cap)
+        lines.push(json!({
+            "timestamp": "2026-12-14T01:00:02Z",
+            "type": "response_item",
+            "payload": {"type": "function_call_output", "output": "z".repeat(300 * 1024)}
+        }).to_string());
+        lines.push(make_msg("user", "input_text", "Recent U1"));
+        lines.push(make_msg("assistant", "output_text", "Recent A1"));
+        lines.push(make_msg("user", "input_text", "Recent U2"));
+        lines.push(make_msg("assistant", "output_text", "Recent A2"));
+        lines.push(make_msg("user", "input_text", "Recent U3"));
+        lines.push(make_msg("assistant", "output_text", "Recent A3"));
+        let large_content = lines.join("\n") + "\n";
+        assert!(large_content.len() > 700 * 1024);
+        fs::write(&large_path, large_content).unwrap();
+
+        let provider =
+            CodexProvider::with_config(dir.path().to_path_buf(), None, Duration::from_secs(5));
+        let large_session = Session {
+            source: ProviderKind::Codex,
+            updated: DateTime::<Utc>::from_timestamp(1733450000, 0).unwrap(),
+            state: "active".to_string(),
+            status: "idle".to_string(),
+            runtime_state: SessionRuntimeState::Idle,
+            can_resume: true,
+            has_official_delete: true,
+            has_local_delete: false,
+            is_current_dir: false,
+            session_id: "prev-large".to_string(),
+            size_bytes: None,
+            size_error: None,
+            title: "Preview Test".to_string(),
+            cwd: "/repo/p".to_string(),
+            path: Some(large_path),
+        };
+
+        let preview = provider.session_preview(&large_session, 6);
+        assert_eq!(
+            preview,
+            vec![
+                PreviewMessage {
+                    role: "用户".to_string(),
+                    text: "First real user prompt".to_string(),
+                },
+                PreviewMessage {
+                    role: "助手".to_string(),
+                    text: "Recent A1".to_string(),
+                },
+                PreviewMessage {
+                    role: "用户".to_string(),
+                    text: "Recent U2".to_string(),
+                },
+                PreviewMessage {
+                    role: "助手".to_string(),
+                    text: "Recent A2".to_string(),
+                },
+                PreviewMessage {
+                    role: "用户".to_string(),
+                    text: "Recent U3".to_string(),
+                },
+                PreviewMessage {
+                    role: "助手".to_string(),
+                    text: "Recent A3".to_string(),
+                },
+            ]
+        );
+
+        // 2) Small file (<= 512 KiB): first user prompt must not be duplicated.
+        let small_path = dir.path().join("small.jsonl");
+        let small_lines = [
+            make_msg("user", "input_text", "Only user prompt"),
+            make_msg("assistant", "output_text", "Only assistant reply"),
+        ];
+        fs::write(&small_path, small_lines.join("\n") + "\n").unwrap();
+        let mut small_session = large_session.clone();
+        small_session.session_id = "prev-small".to_string();
+        small_session.path = Some(small_path);
+        assert_eq!(
+            provider.session_preview(&small_session, 6),
+            vec![
+                PreviewMessage {
+                    role: "用户".to_string(),
+                    text: "Only user prompt".to_string(),
+                },
+                PreviewMessage {
+                    role: "助手".to_string(),
+                    text: "Only assistant reply".to_string(),
+                },
+            ]
+        );
+
+        // 3) Overlapping file (~600 KiB) where first user sits inside both head (0..256K)
+        //    and tail (file_len-512K..file_len): must not duplicate first user prompt.
+        let overlap_path = dir.path().join("overlap.jsonl");
+        let mut ov_lines = Vec::new();
+        for _ in 0..40 {
+            ov_lines.push(filler.clone()); // ~160 KiB before first user
+        }
+        ov_lines.push(make_msg("user", "input_text", "Overlap first user"));
+        for _ in 0..110 {
+            ov_lines.push(filler.clone()); // ~440 KiB after first user -> total ~600 KiB
+        }
+        ov_lines.push(make_msg("assistant", "output_text", "Overlap final reply"));
+        let ov_content = ov_lines.join("\n") + "\n";
+        assert!(ov_content.len() > 512 * 1024 && ov_content.len() < 700 * 1024);
+        fs::write(&overlap_path, ov_content).unwrap();
+
+        let mut ov_session = large_session;
+        ov_session.session_id = "prev-overlap".to_string();
+        ov_session.path = Some(overlap_path);
+        assert_eq!(
+            provider.session_preview(&ov_session, 6),
+            vec![
+                PreviewMessage {
+                    role: "用户".to_string(),
+                    text: "Overlap first user".to_string(),
+                },
+                PreviewMessage {
+                    role: "助手".to_string(),
+                    text: "Overlap final reply".to_string(),
+                },
+            ]
         );
     }
 }
