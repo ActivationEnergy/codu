@@ -3,7 +3,7 @@ use crate::fs_util::{
     session_size_summary, shorten_home,
 };
 use crate::models::{
-    DataEntry, DataSortKey, ProviderKind, Session, SortKey, filter_and_sort_data,
+    DataEntry, DataSortKey, ProviderKind, QuickFilter, Session, SortKey, filter_and_sort_data,
     filter_and_sort_sessions,
 };
 use crate::providers::Provider;
@@ -27,7 +27,7 @@ use std::process::Command;
 use std::time::Duration;
 
 const SESSION_SORT_ORDER: [SortKey; 6] = [
-    SortKey::State,
+    SortKey::Status,
     SortKey::Size,
     SortKey::Updated,
     SortKey::Title,
@@ -191,9 +191,11 @@ impl TuiApp {
         filter_and_sort_sessions(
             &self.sessions,
             self.source_filter,
+            QuickFilter::All,
             &self.session_query,
             self.session_sort,
             self.session_desc,
+            self.allow_local_delete,
         )
     }
 
@@ -555,7 +557,7 @@ impl TuiApp {
             KeyCode::Char('s') => {
                 self.cycle_source_filter();
             }
-            KeyCode::Char('1') => self.session_sort = SortKey::State,
+            KeyCode::Char('1') => self.session_sort = SortKey::Status,
             KeyCode::Char('2') => self.session_sort = SortKey::Size,
             KeyCode::Char('3') => self.session_sort = SortKey::Updated,
             KeyCode::Char('4') => self.session_sort = SortKey::Title,
@@ -1272,7 +1274,7 @@ impl TuiApp {
         let mut header = format!(
             "  {} {} {:>7} {}  {}",
             fit_text(&col_label(SortKey::Source, "SRC"), 6),
-            fit_text(&col_label(SortKey::State, "STATE"), 8),
+            fit_text(&col_label(SortKey::Status, "STATE"), 8),
             col_label(SortKey::Size, "SIZE"),
             fit_text(&col_label(SortKey::Updated, "UPDATED"), 16),
             fit_text(&col_label(SortKey::Title, "NAME / INTRO"), title_w),
@@ -1768,7 +1770,9 @@ pub fn run_tui(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ActionResult, DiscoveryResult, ProviderCapabilities};
+    use crate::models::{
+        ActionResult, DiscoveryResult, ProviderCapabilities, SessionRuntimeState,
+    };
     use chrono::TimeZone;
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
@@ -1790,6 +1794,11 @@ mod tests {
             updated: Utc.timestamp_opt(secs, 0).single().unwrap(),
             state: "active".to_string(),
             status: "idle".to_string(),
+            runtime_state: SessionRuntimeState::Idle,
+            can_resume: true,
+            has_official_delete: false,
+            has_local_delete: false,
+            is_current_dir: false,
             session_id: id.to_string(),
             size_bytes: size,
             size_error: None,
@@ -1849,21 +1858,16 @@ mod tests {
         fn delete_session(&self, session: &Session, allow_local_delete: bool) -> ActionResult {
             if !self.caps.can_delete_official && !(self.caps.can_delete_local && allow_local_delete)
             {
-                return ActionResult {
-                    ok: false,
-                    detail: "refused".to_string(),
-                };
+                return ActionResult::err("refused");
             }
             self.deleted.lock().unwrap().push(session.session_id.clone());
-            ActionResult {
-                ok: true,
-                detail: "deleted".to_string(),
-            }
+            ActionResult::ok("deleted")
         }
         fn toggle_archive(&self, _session: &Session) -> ActionResult {
             ActionResult {
                 ok: self.caps.can_archive,
                 detail: "toggled".to_string(),
+                updated_session: None,
             }
         }
         fn resume_command(&self, session: &Session) -> Result<Vec<String>, String> {
@@ -1892,14 +1896,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((target_path.to_string(), dry_run));
-            ActionResult {
-                ok: true,
-                detail: if dry_run {
-                    format!("Would purge {target_path}")
-                } else {
-                    format!("Purged {target_path}")
-                },
-            }
+            ActionResult::ok(if dry_run {
+                format!("Would purge {target_path}")
+            } else {
+                format!("Purged {target_path}")
+            })
         }
     }
 
@@ -1970,7 +1971,7 @@ mod tests {
         assert_eq!(app.source_filter, None);
 
         let expected = [
-            ('1', SortKey::State),
+            ('1', SortKey::Status),
             ('2', SortKey::Size),
             ('3', SortKey::Updated),
             ('4', SortKey::Title),

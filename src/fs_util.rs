@@ -2,13 +2,17 @@ use crate::models::Session;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DEFAULT_OPERATION_TIMEOUT_SECS: f64 = 30.0;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const PREVIEW_MAX_LINE_BYTES: usize = 256 * 1024;
+const PREVIEW_HEAD_BYTES: usize = 256 * 1024;
+const PREVIEW_TAIL_CHUNK_BYTES: u64 = 512 * 1024;
+const PREVIEW_SMALL_FILE_MAX_BYTES: u64 = 512 * 1024;
 
 /// Return allocated disk bytes on Unix (`blocks * 512`) or file length elsewhere.
 pub fn allocated_bytes(meta: &Metadata) -> u64 {
@@ -207,8 +211,7 @@ pub fn human_size(size: Option<u64>) -> String {
     unreachable!()
 }
 
-/// Summarize known bytes across sessions without treating unavailable sizes as zero.
-pub fn session_size_summary(sessions: &[Session]) -> String {
+fn accumulate_session_sizes(sessions: &[Session]) -> (u64, usize) {
     let mut total: u64 = 0;
     let mut unknown: usize = 0;
     for session in sessions {
@@ -217,8 +220,24 @@ pub fn session_size_summary(sessions: &[Session]) -> String {
             None => unknown += 1,
         }
     }
+    (total, unknown)
+}
+
+/// Summarize known bytes across sessions without treating unavailable sizes as zero.
+pub fn session_size_summary(sessions: &[Session]) -> String {
+    let (total, unknown) = accumulate_session_sizes(sessions);
     if unknown > 0 {
         format!("已知大小 {}，{unknown} 个会话大小未知", human_size(Some(total)))
+    } else {
+        human_size(Some(total))
+    }
+}
+
+/// Format a compact session size summary for the TUI context bar (e.g. `12.0M (+2?)`).
+pub fn compact_session_size_summary(sessions: &[Session]) -> String {
+    let (total, unknown) = accumulate_session_sizes(sessions);
+    if unknown > 0 {
+        format!("{} (+{unknown}?)", human_size(Some(total)))
     } else {
         human_size(Some(total))
     }
@@ -343,6 +362,260 @@ pub fn fit_text_end(value: &str, width: usize) -> String {
     }
     out.push_str(&" ".repeat(width.saturating_sub(used + 1)));
     out
+}
+
+/// Validate that a session identifier cannot cause CLI option injection or path traversal.
+pub fn is_safe_session_id(id: &str) -> bool {
+    if id.is_empty() || id.starts_with('-') || id.starts_with('.') {
+        return false;
+    }
+    if id
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0' || c == '/' || c == '\\')
+    {
+        return false;
+    }
+    let mut comps = Path::new(id).components();
+    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+}
+
+/// Strip ANSI CSI escape sequences (`ESC [ ... final`) while preserving surrounding UTF-8 text.
+pub fn strip_ansi_csi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            out.push_str(&input[last_copied..i]);
+            let mut j = i + 2;
+            while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                j += 1;
+            }
+            i = j;
+            last_copied = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&input[last_copied..]);
+    out
+}
+
+/// Stream lines from `path`, bounding per-line buffering at `max_line_bytes`.
+///
+/// Lines exceeding `max_line_bytes` (excluding `\n`) are skipped in constant memory
+/// without growing the internal buffer. Stops early if `f` returns `false`.
+pub fn for_each_bounded_line<F>(
+    path: &Path,
+    max_line_bytes: usize,
+    mut f: F,
+) -> io::Result<()>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut skipping = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if !skipping && !buf.is_empty() {
+                let _ = f(&buf);
+            }
+            break;
+        }
+
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let piece = &available[..newline_pos];
+            if !skipping {
+                if buf.len().saturating_add(piece.len()) <= max_line_bytes {
+                    buf.extend_from_slice(piece);
+                    let keep_going = f(&buf);
+                    buf.clear();
+                    reader.consume(newline_pos + 1);
+                    if !keep_going {
+                        break;
+                    }
+                    continue;
+                }
+                buf.clear();
+            }
+            skipping = false;
+            buf.clear();
+            reader.consume(newline_pos + 1);
+        } else {
+            let len = available.len();
+            if !skipping {
+                if buf.len().saturating_add(len) <= max_line_bytes {
+                    buf.extend_from_slice(available);
+                } else {
+                    // Discard accumulated bytes immediately so memory never exceeds max_line_bytes.
+                    buf.clear();
+                    skipping = true;
+                }
+            }
+            reader.consume(len);
+        }
+    }
+
+    Ok(())
+}
+
+/// Bounded head and tail byte lines with their exact absolute byte offsets in the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedPreviewLines {
+    pub head: Vec<(u64, Vec<u8>)>,
+    pub tail: Vec<(u64, Vec<u8>)>,
+}
+
+fn collect_bounded_lines(
+    buf: &[u8],
+    base_offset: u64,
+    drop_first_partial: bool,
+    drop_last_partial: bool,
+) -> Vec<(u64, Vec<u8>)> {
+    let mut start = if drop_first_partial {
+        let Some(first_nl) = buf.iter().position(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        first_nl + 1
+    } else {
+        0
+    };
+
+    let mut lines = Vec::new();
+    while start < buf.len() {
+        if let Some(rel_nl) = buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel_nl;
+            let slice = &buf[start..end];
+            if !slice.is_empty() && slice.len() <= PREVIEW_MAX_LINE_BYTES {
+                lines.push((base_offset + start as u64, slice.to_vec()));
+            }
+            start = end + 1;
+        } else {
+            if !drop_last_partial {
+                let slice = &buf[start..];
+                if !slice.is_empty() && slice.len() <= PREVIEW_MAX_LINE_BYTES {
+                    lines.push((base_offset + start as u64, slice.to_vec()));
+                }
+            }
+            break;
+        }
+    }
+    lines
+}
+
+/// Read bounded head/tail lines from a regular file for conversation preview.
+///
+/// Rejects symlinks and non-regular files. Reads at most `512 KiB` in one pass when
+/// `len <= 512 KiB`; otherwise reads a `256 KiB` head window and a `512 KiB` tail window
+/// (stepping back by at most one more `512 KiB` chunk if the first tail window yielded zero
+/// valid lines, capped at `1.25 MiB` total).
+pub fn read_bounded_preview_lines(path: &Path) -> io::Result<BoundedPreviewLines> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "preview target must be a regular non-symlink file",
+        ));
+    }
+
+    let file_len = meta.len();
+    let mut file = File::open(path)?;
+
+    if file_len <= PREVIEW_SMALL_FILE_MAX_BYTES {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        (&mut file)
+            .take(PREVIEW_SMALL_FILE_MAX_BYTES)
+            .read_to_end(&mut buf)?;
+        let head = collect_bounded_lines(&buf, 0, false, false);
+        return Ok(BoundedPreviewLines {
+            head,
+            tail: Vec::new(),
+        });
+    }
+
+    let mut head_buf = Vec::with_capacity(PREVIEW_HEAD_BYTES);
+    (&mut file)
+        .take(PREVIEW_HEAD_BYTES as u64)
+        .read_to_end(&mut head_buf)?;
+    let head = collect_bounded_lines(&head_buf, 0, false, true);
+
+    let tail1_start = file_len.saturating_sub(PREVIEW_TAIL_CHUNK_BYTES);
+    file.seek(SeekFrom::Start(tail1_start))?;
+    let mut tail1_buf = Vec::with_capacity(PREVIEW_TAIL_CHUNK_BYTES as usize);
+    (&mut file)
+        .take(PREVIEW_TAIL_CHUNK_BYTES)
+        .read_to_end(&mut tail1_buf)?;
+    let mut tail = collect_bounded_lines(&tail1_buf, tail1_start, tail1_start > 0, false);
+
+    if tail.is_empty() && tail1_start > 0 {
+        let tail2_start = tail1_start.saturating_sub(PREVIEW_TAIL_CHUNK_BYTES);
+        let tail2_len = tail1_start - tail2_start;
+        file.seek(SeekFrom::Start(tail2_start))?;
+        let mut combined = Vec::with_capacity(tail2_len as usize + tail1_buf.len());
+        (&mut file).take(tail2_len).read_to_end(&mut combined)?;
+        combined.extend_from_slice(&tail1_buf);
+        tail = collect_bounded_lines(&combined, tail2_start, tail2_start > 0, false);
+    }
+
+    Ok(BoundedPreviewLines { head, tail })
+}
+
+/// Responsive column widths for the upgraded session table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTableLayout {
+    pub updated_width: usize,
+    pub title_width: usize,
+    pub cwd_width: usize,
+}
+
+/// Compute responsive `(updated_width, title_width, cwd_width)` for `terminal_width`.
+pub fn session_table_layout(terminal_width: usize) -> SessionTableLayout {
+    // Fixed prefix before UPDATED:
+    // marker(2) + src(6) + space(1) + status(8) + space(1) + del(6) + space(1) + size(7) + space(1) = 33
+    let updated_width = if terminal_width >= 96 {
+        16
+    } else if terminal_width >= 64 {
+        11
+    } else {
+        0
+    };
+
+    let fixed_width = 33 + if updated_width > 0 { updated_width + 2 } else { 0 };
+    let usable = terminal_width.saturating_sub(1 + fixed_width);
+
+    if terminal_width >= 76 {
+        let min_cwd = if terminal_width >= 96 { 12 } else { 10 };
+        if usable >= 14 + 2 + min_cwd {
+            let desired_title = (terminal_width / 4).clamp(14, 28);
+            let max_title = usable - 2 - min_cwd;
+            let title_width = desired_title.min(max_title);
+            let cwd_width = usable - 2 - title_width;
+            return SessionTableLayout {
+                updated_width,
+                title_width,
+                cwd_width,
+            };
+        }
+    }
+
+    SessionTableLayout {
+        updated_width,
+        title_width: usable,
+        cwd_width: 0,
+    }
 }
 
 /// Compute `(title_width, cwd_width)` for the multi-provider session table (`SRC` included).
@@ -485,6 +758,11 @@ mod tests {
                 updated: Utc.timestamp_opt(100, 0).single().unwrap(),
                 state: "active".to_string(),
                 status: "unknown".to_string(),
+                runtime_state: crate::models::SessionRuntimeState::Unknown,
+                can_resume: true,
+                has_official_delete: false,
+                has_local_delete: false,
+                is_current_dir: false,
                 session_id: "1".to_string(),
                 size_bytes: Some(2048),
                 size_error: None,
@@ -497,6 +775,11 @@ mod tests {
                 updated: Utc.timestamp_opt(100, 0).single().unwrap(),
                 state: "local".to_string(),
                 status: "unknown".to_string(),
+                runtime_state: crate::models::SessionRuntimeState::Unknown,
+                can_resume: true,
+                has_official_delete: false,
+                has_local_delete: false,
+                is_current_dir: false,
                 session_id: "2".to_string(),
                 size_bytes: None,
                 size_error: None,
@@ -519,5 +802,241 @@ mod tests {
             let sub = home.join("projects");
             assert_eq!(shorten_home(&sub.to_string_lossy()), "~/projects");
         }
+    }
+
+    #[test]
+    fn test_is_safe_session_id() {
+        for valid in [
+            "550e8400-e29b-41d4-a716-446655440000",
+            "agent-abc123",
+            "conv_1",
+        ] {
+            assert!(is_safe_session_id(valid), "expected valid: {valid:?}");
+        }
+        for invalid in [
+            "",
+            "-x",
+            "--older-than=0s",
+            ".hidden",
+            "..",
+            ".",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a\0b",
+            "a\nb",
+        ] {
+            assert!(!is_safe_session_id(invalid), "expected invalid: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_strip_ansi_csi() {
+        assert_eq!(strip_ansi_csi("\x1b[32mrunning\x1b[0m"), "running");
+        assert_eq!(
+            strip_ansi_csi("\x1b[1;38;5;208m中文\x1b[0m\x1b[2K完成"),
+            "中文完成"
+        );
+        assert_eq!(strip_ansi_csi("plain text"), "plain text");
+    }
+
+    #[test]
+    fn test_for_each_bounded_line_skips_oversized_lines() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("bounded.jsonl");
+
+        let mut content = Vec::new();
+        content.extend_from_slice(b"{\"id\":1}\n");
+        content.extend_from_slice(&vec![b'x'; 700 * 1024]);
+        content.push(b'\n');
+        content.extend_from_slice(b"{\"id\":2}\n");
+        fs::write(&path, &content).unwrap();
+
+        let mut seen = Vec::new();
+        for_each_bounded_line(&path, 64 * 1024, |line| {
+            seen.push(String::from_utf8_lossy(line).into_owned());
+            true
+        })
+        .unwrap();
+
+        assert_eq!(seen, vec!["{\"id\":1}", "{\"id\":2}"]);
+
+        // Early stop when callback returns false
+        let mut early = Vec::new();
+        for_each_bounded_line(&path, 64 * 1024, |line| {
+            early.push(String::from_utf8_lossy(line).into_owned());
+            false
+        })
+        .unwrap();
+        assert_eq!(early, vec!["{\"id\":1}"]);
+    }
+
+    #[test]
+    fn test_read_bounded_preview_lines_small_and_large_utf8() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Small file (<= 512 KiB): single pass in `head`, empty `tail`
+        let small_path = dir.path().join("small.jsonl");
+        let small_data = b"first line\nsecond line\n";
+        fs::write(&small_path, small_data).unwrap();
+        let small_res = read_bounded_preview_lines(&small_path).unwrap();
+        assert!(small_res.tail.is_empty());
+        assert_eq!(
+            small_res.head,
+            vec![
+                (0u64, b"first line".to_vec()),
+                (11u64, b"second line".to_vec()),
+            ]
+        );
+
+        // 2. Large file (> 1.3 MiB) with multibyte Chinese text crossing file_len - 512 KiB
+        //    and a > 300 KiB oversized line inside the tail window.
+        let large_path = dir.path().join("large.jsonl");
+        let mut large = Vec::new();
+        let head_line = "head-用户消息\n".as_bytes();
+        large.extend_from_slice(head_line);
+        // Fill ~950 KiB with Chinese UTF-8 lines so file_len - 512 KiB lands in Chinese text
+        let filler_line = "边界中文字符测试填充内容\n".as_bytes();
+        while large.len() < 950 * 1024 {
+            large.extend_from_slice(filler_line);
+        }
+        // Append an oversized 320 KiB line inside the tail region
+        let oversized_offset = large.len() as u64;
+        large.extend_from_slice(&vec![b'a'; 320 * 1024]);
+        large.push(b'\n');
+        // Append final valid UTF-8 lines in the tail
+        let tail1_offset = large.len() as u64;
+        let tail1 = "tail-用户消息一\n".as_bytes();
+        large.extend_from_slice(tail1);
+        let tail2_offset = large.len() as u64;
+        let tail2 = "tail-助手回复二\n".as_bytes();
+        large.extend_from_slice(tail2);
+        while large.len() < 1400 * 1024 {
+            large.extend_from_slice("尾随行中文测试\n".as_bytes());
+        }
+        let final_line = "tail-最终消息\n".as_bytes();
+        // Adjust length so final (file_len - 512 KiB) lands strictly mid-UTF-8 char
+        while (large[large.len() + final_line.len() - 512 * 1024] & 0xC0) != 0x80 {
+            large.extend_from_slice(b"x\n");
+        }
+        let final_offset = large.len() as u64;
+        large.extend_from_slice(final_line);
+        let boundary = large.len() - 512 * 1024;
+        assert!(large.len() > 1300 * 1024);
+        assert_eq!(
+            large[boundary] & 0xC0,
+            0x80,
+            "file_len - 512 KiB should land mid-UTF-8 character"
+        );
+
+        // Ensure boundary file_len - 512 KiB does not panic and handles partial multibyte boundary
+        fs::write(&large_path, &large).unwrap();
+        let large_res = read_bounded_preview_lines(&large_path).unwrap();
+        assert_eq!(large_res.head[0], (0, b"head-\xe7\x94\xa8\xe6\x88\xb7\xe6\xb6\x88\xe6\x81\xaf".to_vec()));
+        assert!(
+            !large_res.tail.iter().any(|(off, _)| *off == oversized_offset),
+            "oversized > 256 KiB line must be skipped"
+        );
+        assert!(large_res.tail.contains(&(tail1_offset, b"tail-\xe7\x94\xa8\xe6\x88\xb7\xe6\xb6\x88\xe6\x81\xaf\xe4\xb8\x80".to_vec())));
+        assert!(large_res.tail.contains(&(tail2_offset, b"tail-\xe5\x8a\xa9\xe6\x89\x8b\xe5\x9b\x9e\xe5\xa4\x8d\xe4\xba\x8c".to_vec())));
+        assert!(large_res.tail.contains(&(final_offset, b"tail-\xe6\x9c\x80\xe7\xbb\x88\xe6\xb6\x88\xe6\x81\xaf".to_vec())));
+        for (_, bytes) in large_res.head.iter().chain(large_res.tail.iter()) {
+            assert!(std::str::from_utf8(bytes).is_ok());
+            assert!(bytes.len() <= 256 * 1024);
+        }
+
+        // 3. Large file ending in a 600 KiB single line falls back to a second 512 KiB chunk
+        let fallback_path = dir.path().join("tail_giant.jsonl");
+        let mut fb = Vec::new();
+        fb.extend_from_slice(b"head-msg\n");
+        while fb.len() < 800 * 1024 {
+            fb.extend_from_slice(b"middle-normal-line\n");
+        }
+        let last_valid_off = fb.len() as u64;
+        let last_valid = b"last-valid-before-giant";
+        fb.extend_from_slice(last_valid);
+        fb.push(b'\n');
+        let giant_off = fb.len() as u64;
+        fb.extend_from_slice(&vec![b'z'; 600 * 1024]);
+        fb.push(b'\n');
+        fs::write(&fallback_path, &fb).unwrap();
+
+        let fb_res = read_bounded_preview_lines(&fallback_path).unwrap();
+        assert!(!fb_res.tail.is_empty(), "second 512 KiB chunk should recover lines");
+        assert!(fb_res.tail.contains(&(last_valid_off, last_valid.to_vec())));
+        assert!(!fb_res.tail.iter().any(|(off, _)| *off == giant_off));
+
+        // 4. Rejects symlinks and directories
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.jsonl");
+            std::os::unix::fs::symlink(&small_path, &link).unwrap();
+            assert!(read_bounded_preview_lines(&link).is_err());
+        }
+        assert!(read_bounded_preview_lines(dir.path()).is_err());
+    }
+
+    #[test]
+    fn test_session_table_layout_responsive() {
+        let wide = session_table_layout(100);
+        assert_eq!(wide.updated_width, 16);
+        assert!(wide.cwd_width >= 12);
+
+        let std80 = session_table_layout(80);
+        assert_eq!(std80.updated_width, 11);
+        assert!(std80.title_width >= 14);
+        assert!(std80.cwd_width >= 10);
+
+        let medium70 = session_table_layout(70);
+        assert_eq!(medium70.updated_width, 11);
+        assert_eq!(medium70.cwd_width, 0);
+        assert!(medium70.title_width >= 14);
+
+        let narrow58 = session_table_layout(58);
+        assert_eq!(narrow58.updated_width, 0);
+        assert_eq!(narrow58.cwd_width, 0);
+        assert!(narrow58.title_width >= 12);
+    }
+
+    #[test]
+    fn test_compact_session_size_summary() {
+        let sessions = vec![
+            Session {
+                source: ProviderKind::Codex,
+                updated: Utc.timestamp_opt(100, 0).single().unwrap(),
+                state: "active".to_string(),
+                status: "idle".to_string(),
+                runtime_state: crate::models::SessionRuntimeState::Idle,
+                can_resume: true,
+                has_official_delete: true,
+                has_local_delete: false,
+                is_current_dir: false,
+                session_id: "1".to_string(),
+                size_bytes: Some(2048),
+                size_error: None,
+                title: "t".to_string(),
+                cwd: String::new(),
+                path: None,
+            },
+            Session {
+                source: ProviderKind::Agy,
+                updated: Utc.timestamp_opt(100, 0).single().unwrap(),
+                state: "local".to_string(),
+                status: "unknown".to_string(),
+                runtime_state: crate::models::SessionRuntimeState::Unknown,
+                can_resume: true,
+                has_official_delete: false,
+                has_local_delete: false,
+                is_current_dir: false,
+                session_id: "2".to_string(),
+                size_bytes: None,
+                size_error: None,
+                title: "t2".to_string(),
+                cwd: String::new(),
+                path: None,
+            },
+        ];
+        assert_eq!(compact_session_size_summary(&sessions), "2.0K (+1?)");
+        assert_eq!(compact_session_size_summary(&sessions[..1]), "2.0K");
     }
 }

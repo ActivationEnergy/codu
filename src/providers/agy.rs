@@ -1,6 +1,7 @@
 use crate::fs_util::{canonical_directory, data_size, human_size, normalize_text, parse_timestamp};
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, ProviderCapabilities, ProviderKind, Session,
+    SessionRuntimeState,
 };
 use crate::providers::{Provider, resolve_binary, resolve_home_root};
 use chrono::{DateTime, Utc};
@@ -473,6 +474,11 @@ impl Provider for AgyProvider {
                 updated,
                 state: "local".to_string(),
                 status: "unknown".to_string(),
+                runtime_state: SessionRuntimeState::Unknown,
+                can_resume: true,
+                has_official_delete: false,
+                has_local_delete: true,
+                is_current_dir: false,
                 session_id: dir_name,
                 size_bytes,
                 size_error,
@@ -491,17 +497,11 @@ impl Provider for AgyProvider {
 
     fn delete_session(&self, session: &Session, allow_local_delete: bool) -> ActionResult {
         if !allow_local_delete {
-            return ActionResult {
-                ok: false,
-                detail: REFUSE_DEFAULT_DELETE.to_string(),
-            };
+            return ActionResult::err(REFUSE_DEFAULT_DELETE);
         }
 
         let Some(ref path) = session.path else {
-            return ActionResult {
-                ok: false,
-                detail: "会话缺少本地目录路径".to_string(),
-            };
+            return ActionResult::err("会话缺少本地目录路径");
         };
 
         if path
@@ -512,56 +512,35 @@ impl Provider for AgyProvider {
                 .split(['/', '\\'])
                 .any(|seg| seg == "." || seg == "..")
         {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径包含非法相对组件，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径包含非法相对组件，拒绝删除");
         }
 
         let Some(file_name) = path.file_name() else {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径不在 AGY brain/ 目录内，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径不在 AGY brain/ 目录内，拒绝删除");
         };
 
         let Ok(expected_parent) = self.root.join("brain").canonicalize() else {
-            return ActionResult {
-                ok: false,
-                detail: "无法解析 AGY brain 目录".to_string(),
-            };
+            return ActionResult::err("无法解析 AGY brain 目录");
         };
 
         let actual_parent = path.parent().and_then(|p| p.canonicalize().ok());
         if actual_parent.as_ref() != Some(&expected_parent) {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径不在 AGY brain/ 目录内，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径不在 AGY brain/ 目录内，拒绝删除");
         }
 
         let target = expected_parent.join(file_name);
         let meta = match fs::symlink_metadata(&target) {
             Ok(meta) => meta,
             Err(err) => {
-                return ActionResult {
-                    ok: false,
-                    detail: format!("无法读取会话目录：{err}"),
-                };
+                return ActionResult::err(format!("无法读取会话目录：{err}"));
             }
         };
 
         if meta.file_type().is_symlink() {
-            return ActionResult {
-                ok: false,
-                detail: "拒绝删除符号链接".to_string(),
-            };
+            return ActionResult::err("拒绝删除符号链接");
         }
         if !meta.is_dir() {
-            return ActionResult {
-                ok: false,
-                detail: "目标不是目录，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标不是目录，拒绝删除");
         }
 
         let resolved_parent = target
@@ -570,29 +549,17 @@ impl Provider for AgyProvider {
             .and_then(|c| c.parent().map(Path::to_path_buf));
 
         if resolved_parent.as_ref() != Some(&expected_parent) {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径不在 AGY brain/ 目录内，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径不在 AGY brain/ 目录内，拒绝删除");
         }
 
         match fs::remove_dir_all(&target) {
-            Ok(()) => ActionResult {
-                ok: true,
-                detail: String::new(),
-            },
-            Err(err) => ActionResult {
-                ok: false,
-                detail: err.to_string(),
-            },
+            Ok(()) => ActionResult::ok(""),
+            Err(err) => ActionResult::err(err.to_string()),
         }
     }
 
     fn toggle_archive(&self, _session: &Session) -> ActionResult {
-        ActionResult {
-            ok: false,
-            detail: "AGY 不支持归档或取消归档会话".to_string(),
-        }
+        ActionResult::err("AGY 不支持归档或取消归档会话")
     }
 
     fn resume_command(&self, session: &Session) -> Result<Vec<String>, String> {
@@ -683,10 +650,7 @@ impl Provider for AgyProvider {
     }
 
     fn purge_project(&self, _target_path: &str, _dry_run: bool) -> ActionResult {
-        ActionResult {
-            ok: false,
-            detail: "AGY 不支持按项目清理".to_string(),
-        }
+        ActionResult::err("AGY 不支持按项目清理")
     }
 }
 
@@ -705,6 +669,11 @@ mod tests {
             updated: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
             state: "local".to_string(),
             status: "unknown".to_string(),
+            runtime_state: SessionRuntimeState::Unknown,
+            can_resume: true,
+            has_official_delete: false,
+            has_local_delete: true,
+            is_current_dir: false,
             session_id: id.to_string(),
             size_bytes: Some(0),
             size_error: None,

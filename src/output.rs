@@ -209,6 +209,7 @@ impl Drop for StartupProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::SessionRuntimeState;
     use chrono::{DateTime, TimeZone, Utc};
     use std::path::PathBuf;
 
@@ -222,6 +223,11 @@ mod tests {
                 updated: t1,
                 state: "active".to_string(),
                 status: "idle".to_string(),
+                runtime_state: SessionRuntimeState::Idle,
+                can_resume: true,
+                has_official_delete: true,
+                has_local_delete: false,
+                is_current_dir: false,
                 session_id: "sid-1".to_string(),
                 size_bytes: None,
                 size_error: Some("目录扫描不完整".to_string()),
@@ -234,6 +240,11 @@ mod tests {
                 updated: t2,
                 state: "local".to_string(),
                 status: "unknown".to_string(),
+                runtime_state: SessionRuntimeState::Unknown,
+                can_resume: true,
+                has_official_delete: false,
+                has_local_delete: true,
+                is_current_dir: false,
                 session_id: "sid-2".to_string(),
                 size_bytes: Some(0),
                 size_error: None,

@@ -3,6 +3,7 @@ use crate::fs_util::{
 };
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, ProviderCapabilities, ProviderKind, Session,
+    SessionRuntimeState,
 };
 use crate::providers::{Provider, resolve_binary, resolve_home_root};
 use chrono::{DateTime, Utc};
@@ -393,10 +394,7 @@ impl ClaudeProvider {
 
     fn run_claude_command(&self, args: &[&str]) -> ActionResult {
         let Some(ref bin) = self.bin else {
-            return ActionResult {
-                ok: false,
-                detail: "找不到 claude 命令".to_string(),
-            };
+            return ActionResult::err("找不到 claude 命令");
         };
 
         let mut child = match Command::new(bin)
@@ -408,10 +406,7 @@ impl ClaudeProvider {
         {
             Ok(child) => child,
             Err(err) => {
-                return ActionResult {
-                    ok: false,
-                    detail: err.to_string(),
-                };
+                return ActionResult::err(err.to_string());
             }
         };
 
@@ -445,10 +440,7 @@ impl ClaudeProvider {
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return ActionResult {
-                        ok: false,
-                        detail: err.to_string(),
-                    };
+                    return ActionResult::err(err.to_string());
                 }
             }
         };
@@ -461,10 +453,7 @@ impl ClaudeProvider {
             .unwrap_or_default();
 
         let Some(exit_status) = status else {
-            return ActionResult {
-                ok: false,
-                detail: format!("Claude 操作在 {} 秒后超时", format_secs(self.timeout)),
-            };
+            return ActionResult::err(format!("Claude 操作在 {} 秒后超时", format_secs(self.timeout)));
         };
 
         if exit_status.success() {
@@ -473,7 +462,7 @@ impl ClaudeProvider {
             } else {
                 stderr.trim().to_string()
             };
-            ActionResult { ok: true, detail }
+            ActionResult::ok(detail)
         } else {
             let detail = if !stderr.trim().is_empty() {
                 stderr.trim().to_string()
@@ -482,7 +471,7 @@ impl ClaudeProvider {
             } else {
                 format!("claude 返回状态码 {}", exit_status.code().unwrap_or(-1))
             };
-            ActionResult { ok: false, detail }
+            ActionResult::err(detail)
         }
     }
 }
@@ -596,6 +585,11 @@ impl Provider for ClaudeProvider {
                     updated,
                     state: "local".to_string(),
                     status: "unknown".to_string(),
+                    runtime_state: SessionRuntimeState::Unknown,
+                    can_resume: true,
+                    has_official_delete: false,
+                    has_local_delete: true,
+                    is_current_dir: false,
                     session_id: session_id.clone(),
                     size_bytes: Some(file_meta.len()),
                     size_error: None,
@@ -623,17 +617,11 @@ impl Provider for ClaudeProvider {
 
     fn delete_session(&self, session: &Session, allow_local_delete: bool) -> ActionResult {
         if !allow_local_delete {
-            return ActionResult {
-                ok: false,
-                detail: REFUSE_DEFAULT_DELETE.to_string(),
-            };
+            return ActionResult::err(REFUSE_DEFAULT_DELETE);
         }
 
         let Some(ref path) = session.path else {
-            return ActionResult {
-                ok: false,
-                detail: "会话缺少本地文件路径".to_string(),
-            };
+            return ActionResult::err("会话缺少本地文件路径");
         };
 
         if path
@@ -644,51 +632,30 @@ impl Provider for ClaudeProvider {
                 .split(['/', '\\'])
                 .any(|seg| seg == "." || seg == "..")
         {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径包含非法相对组件，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径包含非法相对组件，拒绝删除");
         }
 
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            return ActionResult {
-                ok: false,
-                detail: "目标不是 .jsonl 会话文件，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标不是 .jsonl 会话文件，拒绝删除");
         }
 
         let Some(file_name) = path.file_name() else {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
         };
         let Some(proj_dir) = path.parent() else {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
         };
         let Some(proj_name) = proj_dir.file_name() else {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
         };
 
         let Ok(expected_projects) = self.root.join("projects").canonicalize() else {
-            return ActionResult {
-                ok: false,
-                detail: "无法解析 Claude projects 目录".to_string(),
-            };
+            return ActionResult::err("无法解析 Claude projects 目录");
         };
 
         let actual_projects = proj_dir.parent().and_then(|p| p.canonicalize().ok());
         if actual_projects.as_ref() != Some(&expected_projects) {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
         }
 
         let expected_proj_dir = expected_projects.join(proj_name);
@@ -701,34 +668,22 @@ impl Provider for ClaudeProvider {
             .and_then(|c| c.parent().map(Path::to_path_buf));
 
         if !proj_is_real_dir || resolved_proj_parent.as_ref() != Some(&expected_projects) {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
         }
 
         let target = expected_proj_dir.join(file_name);
         let meta = match fs::symlink_metadata(&target) {
             Ok(meta) => meta,
             Err(err) => {
-                return ActionResult {
-                    ok: false,
-                    detail: format!("无法读取会话文件：{err}"),
-                };
+                return ActionResult::err(format!("无法读取会话文件：{err}"));
             }
         };
 
         if meta.file_type().is_symlink() {
-            return ActionResult {
-                ok: false,
-                detail: "拒绝删除符号链接".to_string(),
-            };
+            return ActionResult::err("拒绝删除符号链接");
         }
         if !meta.is_file() {
-            return ActionResult {
-                ok: false,
-                detail: "目标不是普通文件，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标不是普通文件，拒绝删除");
         }
 
         let resolved_projects = target
@@ -737,29 +692,17 @@ impl Provider for ClaudeProvider {
             .and_then(|c| c.parent().and_then(|p| p.parent()).map(Path::to_path_buf));
 
         if resolved_projects.as_ref() != Some(&expected_projects) {
-            return ActionResult {
-                ok: false,
-                detail: "目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string(),
-            };
+            return ActionResult::err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除");
         }
 
         match fs::remove_file(&target) {
-            Ok(()) => ActionResult {
-                ok: true,
-                detail: String::new(),
-            },
-            Err(err) => ActionResult {
-                ok: false,
-                detail: err.to_string(),
-            },
+            Ok(()) => ActionResult::ok(""),
+            Err(err) => ActionResult::err(err.to_string()),
         }
     }
 
     fn toggle_archive(&self, _session: &Session) -> ActionResult {
-        ActionResult {
-            ok: false,
-            detail: "Claude Code 不支持归档或取消归档会话".to_string(),
-        }
+        ActionResult::err("Claude Code 不支持归档或取消归档会话")
     }
 
     fn resume_command(&self, session: &Session) -> Result<Vec<String>, String> {
@@ -856,10 +799,7 @@ impl Provider for ClaudeProvider {
     fn purge_project(&self, target_path: &str, dry_run: bool) -> ActionResult {
         let trimmed = target_path.trim();
         if trimmed.is_empty() || trimmed.starts_with('-') || !Path::new(trimmed).is_absolute() {
-            return ActionResult {
-                ok: false,
-                detail: "缺少可清理的项目路径或路径无效".to_string(),
-            };
+            return ActionResult::err("缺少可清理的项目路径或路径无效");
         }
         let flag = if dry_run { "--dry-run" } else { "--yes" };
         self.run_claude_command(&["purge", flag, trimmed])
@@ -881,6 +821,11 @@ mod tests {
             updated: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
             state: "local".to_string(),
             status: "unknown".to_string(),
+            runtime_state: SessionRuntimeState::Unknown,
+            can_resume: true,
+            has_official_delete: false,
+            has_local_delete: true,
+            is_current_dir: false,
             session_id: id.to_string(),
             size_bytes: Some(128),
             size_error: None,

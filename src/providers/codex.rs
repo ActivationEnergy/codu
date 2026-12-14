@@ -4,6 +4,7 @@ use crate::fs_util::{
 };
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, ProviderCapabilities, ProviderKind, Session,
+    SessionRuntimeState,
 };
 use crate::providers::Provider;
 use chrono::{DateTime, Utc};
@@ -661,6 +662,11 @@ fn session_from_thread(thread: &Map<String, Value>, state: &str) -> Option<Sessi
         updated,
         state: state.to_string(),
         status: status_name(thread.get("status")),
+        runtime_state: SessionRuntimeState::Unknown,
+        can_resume: true,
+        has_official_delete: true,
+        has_local_delete: false,
+        is_current_dir: false,
         session_id: session_id.to_string(),
         size_bytes,
         size_error,
@@ -1141,6 +1147,11 @@ impl CodexProvider {
                     updated,
                     state: state.to_string(),
                     status: "unknown".to_string(),
+                    runtime_state: SessionRuntimeState::Unknown,
+                    can_resume: true,
+                    has_official_delete: true,
+                    has_local_delete: false,
+                    is_current_dir: false,
                     session_id: session_id.to_string(),
                     size_bytes: Some(file_meta.len()),
                     size_error: None,
@@ -1165,10 +1176,7 @@ impl CodexProvider {
 
     fn run_codex_action(&self, args: &[&str]) -> ActionResult {
         let Some(ref bin) = self.bin else {
-            return ActionResult {
-                ok: false,
-                detail: "找不到 codex 命令".to_string(),
-            };
+            return ActionResult::err("找不到 codex 命令");
         };
 
         let mut child = match Command::new(bin)
@@ -1180,10 +1188,7 @@ impl CodexProvider {
         {
             Ok(child) => child,
             Err(err) => {
-                return ActionResult {
-                    ok: false,
-                    detail: err.to_string(),
-                };
+                return ActionResult::err(err.to_string());
             }
         };
 
@@ -1217,10 +1222,7 @@ impl CodexProvider {
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return ActionResult {
-                        ok: false,
-                        detail: err.to_string(),
-                    };
+                    return ActionResult::err(err.to_string());
                 }
             }
         };
@@ -1233,10 +1235,7 @@ impl CodexProvider {
             .unwrap_or_default();
 
         let Some(exit_status) = status else {
-            return ActionResult {
-                ok: false,
-                detail: format!("Codex 操作在 {} 秒后超时", format_secs(self.timeout)),
-            };
+            return ActionResult::err(format!("Codex 操作在 {} 秒后超时", format_secs(self.timeout)));
         };
 
         let output = if !stderr.trim().is_empty() {
@@ -1246,10 +1245,7 @@ impl CodexProvider {
         };
 
         if exit_status.success() {
-            ActionResult {
-                ok: true,
-                detail: output,
-            }
+            ActionResult::ok(output)
         } else {
             let detail = if output.is_empty() {
                 format!(
@@ -1259,7 +1255,7 @@ impl CodexProvider {
             } else {
                 output
             };
-            ActionResult { ok: false, detail }
+            ActionResult::err(detail)
         }
     }
 }
@@ -1363,17 +1359,11 @@ impl Provider for CodexProvider {
         match client.request("thread/delete", params, None) {
             Ok(_) => {
                 client.close(true);
-                ActionResult {
-                    ok: true,
-                    detail: String::new(),
-                }
+                ActionResult::ok("")
             }
             Err(err) => {
                 client.close(false);
-                ActionResult {
-                    ok: false,
-                    detail: normalize_text(&err.to_string()),
-                }
+                ActionResult::err(normalize_text(&err.to_string()))
             }
         }
     }
@@ -1502,10 +1492,7 @@ impl Provider for CodexProvider {
     }
 
     fn purge_project(&self, _target_path: &str, _dry_run: bool) -> ActionResult {
-        ActionResult {
-            ok: false,
-            detail: "Codex 不支持按项目清理".to_string(),
-        }
+        ActionResult::err("Codex 不支持按项目清理")
     }
 }
 
