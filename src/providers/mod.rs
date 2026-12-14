@@ -18,8 +18,6 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Consumed by AgyProvider and ClaudeProvider in Tasks 3-4.
-#[allow(dead_code)]
 pub(crate) const REPROBE_TTL: Duration = Duration::from_secs(2);
 
 /// Unified interface implemented by each local session provider (`codex`, `agy`, `claude`).
@@ -76,8 +74,6 @@ pub trait Provider: Send + Sync {
 }
 
 /// Cap initial status probe subprocess calls at 5 seconds.
-// Consumed by AgyProvider and ClaudeProvider in Tasks 3-4.
-#[allow(dead_code)]
 pub(crate) fn probe_timeout(timeout: Duration) -> Duration {
     timeout.min(Duration::from_secs(5))
 }
@@ -320,16 +316,21 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolve a provider root directory from `env_var` or default relative components under `$HOME`.
-pub(crate) fn resolve_home_root(env_var: &str, default_parts: &[&str]) -> PathBuf {
-    if let Some(val) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
-        return expand_tilde(Path::new(&val));
-    }
+/// Resolve default relative components under `$HOME`.
+pub(crate) fn default_home_root(default_parts: &[&str]) -> PathBuf {
     let mut root = home_dir().unwrap_or_default();
     for part in default_parts {
         root.push(part);
     }
     root
+}
+
+/// Resolve a provider root directory from `env_var` or default relative components under `$HOME`.
+pub(crate) fn resolve_home_root(env_var: &str, default_parts: &[&str]) -> PathBuf {
+    if let Some(val) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+        return expand_tilde(Path::new(&val));
+    }
+    default_home_root(default_parts)
 }
 
 /// Resolve a provider CLI binary from `env_var` or by searching `PATH`.
