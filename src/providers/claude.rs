@@ -1,7 +1,7 @@
 use crate::fs_util::{
-    canonical_directory, data_size, for_each_bounded_line, human_size, is_safe_session_id,
-    normalize_text, operation_timeout, parse_timestamp, read_bounded_preview_lines,
-    strip_ansi_csi,
+    canonical_directory, data_size, ensure_real_dir, for_each_bounded_line, human_size,
+    is_absolute_or_tilde, is_safe_session_id, normalize_text, operation_timeout, parse_timestamp,
+    read_bounded_preview_lines, sanitize_single_line, strip_ansi_escapes,
 };
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, PreviewMessage, ProviderCapabilities, ProviderKind,
@@ -9,15 +9,14 @@ use crate::models::{
 };
 use crate::providers::{
     Provider, REPROBE_TTL, collect_preview_messages, probe_timeout, reprobe_timeout,
-    resolve_binary, resolve_home_root, run_noninteractive_command,
+    resolve_binary, resolve_home_root, run_noninteractive_command_with_env,
 };
 #[cfg(test)]
 use crate::providers::default_home_root;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-#[cfg(test)]
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -188,10 +187,10 @@ fn parse_claude_jsonl(path: &Path) -> ClaudeJsonlInfo {
             && let Some(dir) = item
                 .get("cwd")
                 .and_then(Value::as_str)
-                .map(str::trim)
+                .map(sanitize_single_line)
                 .filter(|s| !s.is_empty())
         {
-            cwd = Some(dir.to_string());
+            cwd = Some(dir);
         }
 
         if let Some(ts) = item
@@ -229,8 +228,23 @@ fn parse_claude_jsonl(path: &Path) -> ClaudeJsonlInfo {
     }
 }
 
+fn is_valid_purge_cwd(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    path.is_absolute()
+        && path.parent().is_some()
+        && canonical_directory(path).parent().is_some()
+}
+
 fn resolve_project_purge_target(proj_dir: &Path) -> Option<String> {
-    let Ok(entries) = fs::read_dir(proj_dir) else {
+    let real_proj_dir = ensure_real_dir(proj_dir).ok()?;
+    let Ok(entries) = fs::read_dir(&real_proj_dir) else {
         return None;
     };
     let mut paths: Vec<PathBuf> = entries
@@ -240,8 +254,11 @@ fn resolve_project_purge_target(proj_dir: &Path) -> Option<String> {
         .collect();
     paths.sort();
 
+    let mut chosen_raw: Option<String> = None;
+    let mut chosen_canon: Option<PathBuf> = None;
+
     for path in paths {
-        let mut found: Option<String> = None;
+        let mut file_cwd: Option<String> = None;
         let _ = for_each_bounded_line(&path, JSONL_SCAN_MAX_LINE_BYTES, |raw| {
             let Ok(Value::Object(item)) = serde_json::from_slice::<Value>(raw) else {
                 return true;
@@ -250,18 +267,26 @@ fn resolve_project_purge_target(proj_dir: &Path) -> Option<String> {
                 .get("cwd")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+                .filter(|s| is_valid_purge_cwd(s))
             {
-                found = Some(cwd.to_string());
+                file_cwd = Some(cwd.to_string());
                 return false;
             }
             true
         });
-        if found.is_some() {
-            return found;
+        if let Some(cwd) = file_cwd {
+            let canon = canonical_directory(Path::new(&cwd));
+            match &chosen_canon {
+                None => {
+                    chosen_canon = Some(canon);
+                    chosen_raw = Some(cwd);
+                }
+                Some(prev) if prev == &canon => {}
+                Some(_) => return None,
+            }
         }
     }
-    None
+    chosen_raw
 }
 
 struct DiscoveredJsonlFile {
@@ -274,7 +299,10 @@ struct DiscoveredJsonlFile {
 
 fn scan_projects_dir(root: &Path, progress: &dyn Fn(String)) -> Vec<DiscoveredJsonlFile> {
     let projects_dir = root.join("projects");
-    let Ok(project_entries) = fs::read_dir(&projects_dir) else {
+    let Ok(real_projects_dir) = ensure_real_dir(&projects_dir) else {
+        return Vec::new();
+    };
+    let Ok(project_entries) = fs::read_dir(&real_projects_dir) else {
         return Vec::new();
     };
 
@@ -285,15 +313,16 @@ fn scan_projects_dir(root: &Path, progress: &dyn Fn(String)) -> Vec<DiscoveredJs
         let Ok(proj_entry) = proj_res else {
             continue;
         };
-        let proj_dir = proj_entry.path();
-        let Ok(proj_meta) = fs::symlink_metadata(&proj_dir) else {
+        let real_proj_dir = proj_entry.path();
+        let Ok(proj_meta) = fs::symlink_metadata(&real_proj_dir) else {
             continue;
         };
         if proj_meta.file_type().is_symlink() || !proj_meta.is_dir() {
             continue;
         }
+        let proj_dir = projects_dir.join(proj_entry.file_name());
 
-        let Ok(file_entries) = fs::read_dir(&proj_dir) else {
+        let Ok(file_entries) = fs::read_dir(&real_proj_dir) else {
             continue;
         };
 
@@ -301,23 +330,24 @@ fn scan_projects_dir(root: &Path, progress: &dyn Fn(String)) -> Vec<DiscoveredJs
             let Ok(file_entry) = file_res else {
                 continue;
             };
-            let file_path = file_entry.path();
-            let Ok(file_meta) = fs::symlink_metadata(&file_path) else {
+            let real_file_path = file_entry.path();
+            let Ok(file_meta) = fs::symlink_metadata(&real_file_path) else {
                 continue;
             };
             if file_meta.file_type().is_symlink()
                 || !file_meta.is_file()
-                || file_path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                || real_file_path.extension().and_then(|e| e.to_str()) != Some("jsonl")
             {
                 continue;
             }
+            let file_path = proj_dir.join(file_entry.file_name());
 
             checked += 1;
             progress(format!(
                 "正在扫描 Claude Code projects/，已检查 {checked} 个会话"
             ));
 
-            let info = parse_claude_jsonl(&file_path);
+            let info = parse_claude_jsonl(&real_file_path);
             let session_id = info
                 .session_id
                 .clone()
@@ -347,20 +377,69 @@ fn scan_projects_dir(root: &Path, progress: &dyn Fn(String)) -> Vec<DiscoveredJs
     files
 }
 
+fn collect_subagent_jsonl_files(dir: &Path, in_subagents: bool, depth_remaining: usize, out: &mut Vec<PathBuf>) {
+    let Ok(real_dir) = ensure_real_dir(dir) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&real_dir) else {
+        return;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            if in_subagents && path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                out.push(path);
+            }
+        } else if meta.is_dir() && depth_remaining > 0 {
+            let is_subagents_dir = entry.file_name() == OsStr::new("subagents");
+            if in_subagents || is_subagents_dir {
+                collect_subagent_jsonl_files(
+                    &path,
+                    true,
+                    depth_remaining - 1,
+                    out,
+                );
+            } else {
+                // Also descend into `<session-dir>/subagents/` (one extra hop) without scanning arbitrary nested dirs.
+                let sub = path.join("subagents");
+                if ensure_real_dir(&sub).is_ok() {
+                    collect_subagent_jsonl_files(
+                        &sub,
+                        true,
+                        depth_remaining.saturating_sub(2),
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn collect_project_session_ids(root: &Path, target_path: &str) -> HashSet<String> {
     let target_canon = canonical_directory(Path::new(target_path));
     let files = scan_projects_dir(root, &|_| {});
 
     let mut by_proj: HashMap<PathBuf, Vec<(String, Option<PathBuf>)>> = HashMap::new();
     let mut matching_projs: HashSet<PathBuf> = HashSet::new();
+    let mut all_projs: HashSet<PathBuf> = HashSet::new();
 
     for file in files {
+        all_projs.insert(file.proj_dir.clone());
         let cwd_canon = file
             .info
             .cwd
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+            .filter(|s| !s.is_empty() && is_absolute_or_tilde(s))
             .map(|s| canonical_directory(Path::new(s)));
         if cwd_canon.as_ref() == Some(&target_canon) {
             matching_projs.insert(file.proj_dir.clone());
@@ -369,6 +448,54 @@ fn collect_project_session_ids(root: &Path, target_path: &str) -> HashSet<String
             .entry(file.proj_dir)
             .or_default()
             .push((file.session_id, cwd_canon));
+    }
+
+    // Also include projects that have non-symlink subagent jsonl files (or subagents/ inside matching projects).
+    if let Ok(real_projects_dir) = ensure_real_dir(&root.join("projects"))
+        && let Ok(entries) = fs::read_dir(&real_projects_dir)
+    {
+        for entry_res in entries.flatten() {
+            let path = entry_res.path();
+            if ensure_real_dir(&path).is_ok() {
+                all_projs.insert(root.join("projects").join(entry_res.file_name()));
+            }
+        }
+    }
+
+    for proj_dir in all_projs {
+        let mut sub_files = Vec::new();
+        collect_subagent_jsonl_files(&proj_dir, false, 2, &mut sub_files);
+        for sub_path in sub_files {
+            let info = parse_claude_jsonl(&sub_path);
+            let sid = info
+                .session_id
+                .clone()
+                .or_else(|| {
+                    sub_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_default();
+            if !is_safe_session_id(&sid) {
+                continue;
+            }
+            let cwd_canon = info
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && is_absolute_or_tilde(s))
+                .map(|s| canonical_directory(Path::new(s)));
+            if cwd_canon.as_ref() == Some(&target_canon) {
+                matching_projs.insert(proj_dir.clone());
+            }
+            by_proj
+                .entry(proj_dir.clone())
+                .or_default()
+                .push((sid, cwd_canon));
+        }
     }
 
     let mut ids = HashSet::new();
@@ -497,20 +624,7 @@ fn effective_claude_cli_root() -> PathBuf {
 #[cfg(test)]
 fn effective_claude_cli_root_from(config_dir: Option<&OsStr>) -> PathBuf {
     if let Some(val) = config_dir.filter(|v| !v.is_empty()) {
-        let path = Path::new(val);
-        let mut comps = path.components();
-        if let Some(Component::Normal(first)) = comps.next()
-            && first == "~"
-        {
-            let mut expanded = default_home_root(&[]);
-            if !expanded.as_os_str().is_empty() {
-                for comp in comps {
-                    expanded.push(comp);
-                }
-                return expanded;
-            }
-        }
-        return path.to_path_buf();
+        return canonical_directory(Path::new(val));
     }
     default_home_root(&[".claude"])
 }
@@ -537,6 +651,7 @@ enum AgentsSnapshot {
     IncompleteOrFailed {
         fetched_at: Instant,
         active_by_id: HashMap<String, String>,
+        active_cwds: HashSet<PathBuf>,
         reason: String,
     },
 }
@@ -587,11 +702,9 @@ fn extract_agent_session_id(obj: &Map<String, Value>) -> Option<String> {
 fn extract_agent_cwd(obj: &Map<String, Value>) -> Option<String> {
     for key in ["cwd", "workingDirectory", "working_directory"] {
         if let Some(raw) = obj.get(key).and_then(Value::as_str) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty()
-                && (Path::new(trimmed).is_absolute() || trimmed.starts_with('~'))
-            {
-                return Some(trimmed.to_string());
+            let trimmed = sanitize_single_line(raw);
+            if !trimmed.is_empty() && is_absolute_or_tilde(&trimmed) {
+                return Some(trimmed);
             }
         }
     }
@@ -615,7 +728,7 @@ fn extract_agent_running_status(obj: &Map<String, Value>) -> String {
 }
 
 fn parse_claude_agents_output(raw_stdout: &str) -> ClaudeAgentsParse {
-    let clean = strip_ansi_csi(raw_stdout);
+    let clean = strip_ansi_escapes(raw_stdout);
     let Ok(val) = serde_json::from_str::<Value>(clean.trim()) else {
         return ClaudeAgentsParse::IncompleteOrFailed {
             active_by_id: HashMap::new(),
@@ -679,6 +792,7 @@ pub struct ClaudeProvider {
     bin: Option<PathBuf>,
     timeout: Duration,
     cli_enabled_for_test: bool,
+    raw_claude_config_dir: Option<OsString>,
     #[cfg(test)]
     cli_root_override: Option<PathBuf>,
 }
@@ -687,6 +801,7 @@ impl ClaudeProvider {
     /// Construct a `ClaudeProvider` from environment variables
     /// (`CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, `CLAUDE_BIN`, `CODU_TIMEOUT`).
     pub fn from_env() -> Self {
+        let raw_claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty());
         let root = if std::env::var_os("CLAUDE_HOME").is_some_and(|v| !v.is_empty()) {
             resolve_home_root("CLAUDE_HOME", &[".claude"])
         } else {
@@ -697,6 +812,7 @@ impl ClaudeProvider {
             bin: resolve_binary("CLAUDE_BIN", "claude"),
             timeout: operation_timeout(),
             cli_enabled_for_test: false,
+            raw_claude_config_dir,
             #[cfg(test)]
             cli_root_override: None,
         }
@@ -711,6 +827,7 @@ impl ClaudeProvider {
             bin,
             timeout,
             cli_enabled_for_test: false,
+            raw_claude_config_dir: None,
             #[cfg(test)]
             cli_root_override: None,
         }
@@ -728,6 +845,7 @@ impl ClaudeProvider {
             bin,
             timeout,
             cli_enabled_for_test: cli_enabled,
+            raw_claude_config_dir: None,
             #[cfg(test)]
             cli_root_override: None,
         }
@@ -739,6 +857,9 @@ impl ClaudeProvider {
         claude_config_dir: Option<&OsStr>,
         bin: Option<PathBuf>,
     ) -> Self {
+        let raw_claude_config_dir = claude_config_dir
+            .filter(|v| !v.is_empty())
+            .map(OsStr::to_os_string);
         let cli_root = effective_claude_cli_root_from(claude_config_dir);
         let root = if let Some(val) = claude_home.filter(|v| !v.is_empty()) {
             effective_claude_cli_root_from(Some(val))
@@ -750,6 +871,7 @@ impl ClaudeProvider {
             bin,
             timeout: Duration::from_secs(5),
             cli_enabled_for_test: false,
+            raw_claude_config_dir,
             cli_root_override: Some(cli_root),
         }
     }
@@ -763,6 +885,24 @@ impl ClaudeProvider {
             return canonical_directory(&self.root) == canonical_directory(override_root);
         }
         canonical_directory(&self.root) == canonical_directory(&effective_claude_cli_root())
+    }
+
+    fn needs_expanded_claude_config_dir(&self) -> bool {
+        if !self.cli_root_consistent() {
+            return false;
+        }
+        self.raw_claude_config_dir.as_deref().is_some_and(|raw| {
+            let s = raw.to_string_lossy();
+            s == "~" || s.starts_with("~/") || s.starts_with("~\\")
+        })
+    }
+
+    fn claude_env_overrides(&self) -> Vec<(&'static str, &OsStr)> {
+        if self.needs_expanded_claude_config_dir() {
+            vec![("CLAUDE_CONFIG_DIR", self.root.as_os_str())]
+        } else {
+            Vec::new()
+        }
     }
 
     fn can_use_claude_cli(&self) -> bool {
@@ -785,7 +925,13 @@ impl ClaudeProvider {
             };
         };
 
-        let out = match run_noninteractive_command(bin, &["agents", "--json"], timeout) {
+        let env_overrides = self.claude_env_overrides();
+        let out = match run_noninteractive_command_with_env(
+            bin,
+            &["agents", "--json"],
+            &env_overrides,
+            timeout,
+        ) {
             Ok(out) => out,
             Err(err) => {
                 return ClaudeAgentsParse::IncompleteOrFailed {
@@ -800,7 +946,7 @@ impl ClaudeProvider {
             let detail = if !out.stderr.trim().is_empty() {
                 normalize_text(&out.stderr)
             } else if !out.stdout.trim().is_empty() {
-                normalize_text(&strip_ansi_csi(&out.stdout))
+                normalize_text(&strip_ansi_escapes(&out.stdout))
             } else {
                 format!("退出码 {}", out.exit_code.unwrap_or(-1))
             };
@@ -819,7 +965,13 @@ impl ClaudeProvider {
             return ActionResult::err("找不到 claude 命令");
         };
 
-        let out = match run_noninteractive_command(bin, args, self.timeout) {
+        let env_overrides = self.claude_env_overrides();
+        let out = match run_noninteractive_command_with_env(
+            bin,
+            args,
+            &env_overrides,
+            self.timeout,
+        ) {
             Ok(out) => out,
             Err(err) => return ActionResult::err(err),
         };
@@ -873,11 +1025,11 @@ impl ClaudeProvider {
             return Err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string());
         };
 
-        let Ok(expected_projects) = self.root.join("projects").canonicalize() else {
+        let Ok(expected_projects) = ensure_real_dir(&self.root.join("projects")) else {
             return Err("无法解析 Claude projects 目录".to_string());
         };
 
-        let actual_projects = proj_dir.parent().and_then(|p| p.canonicalize().ok());
+        let actual_projects = proj_dir.parent().and_then(|p| ensure_real_dir(p).ok());
         if actual_projects.as_ref() != Some(&expected_projects) {
             return Err("目标路径不在 Claude projects/<proj>/ 目录内，拒绝删除".to_string());
         }
@@ -958,11 +1110,12 @@ impl ClaudeProvider {
                     },
                     ClaudeAgentsParse::IncompleteOrFailed {
                         active_by_id,
+                        active_cwds,
                         reason,
-                        ..
                     } => AgentsSnapshot::IncompleteOrFailed {
                         fetched_at: Instant::now(),
                         active_by_id,
+                        active_cwds,
                         reason,
                     },
                 });
@@ -976,11 +1129,19 @@ impl ClaudeProvider {
                 }
                 Some(AgentsSnapshot::IncompleteOrFailed {
                     active_by_id,
+                    active_cwds,
                     reason,
                     ..
                 }) => {
                     if active_by_id.contains_key(&session.session_id) {
                         return ActionResult::err("会话正在运行，已中止删除");
+                    }
+                    if is_absolute_or_tilde(&session.cwd)
+                        && active_cwds.contains(&canonical_directory(Path::new(&session.cwd)))
+                    {
+                        return ActionResult::err(
+                            "检测到同一工作目录存在运行中的 Claude 会话，已中止删除",
+                        );
                     }
                     if session.runtime_state != SessionRuntimeState::Unknown {
                         return ActionResult::err(format!(
@@ -1043,7 +1204,7 @@ impl Provider for ClaudeProvider {
         for file in files {
             let cwd = file.info.cwd.unwrap_or_default();
             if let Some(target_dir) = dir_ref
-                && (cwd.is_empty() || canonical_directory(Path::new(&cwd)) != target_dir)
+                && (!is_absolute_or_tilde(&cwd) || canonical_directory(Path::new(&cwd)) != target_dir)
             {
                 continue;
             }
@@ -1179,6 +1340,14 @@ impl Provider for ClaudeProvider {
         ])
     }
 
+    fn resume_env(&self) -> Vec<(String, PathBuf)> {
+        if self.needs_expanded_claude_config_dir() {
+            vec![("CLAUDE_CONFIG_DIR".to_string(), self.root.clone())]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn session_preview(&self, session: &Session, max_messages: usize) -> Vec<PreviewMessage> {
         if max_messages == 0 || !is_safe_session_id(&session.session_id) {
             return Vec::new();
@@ -1274,7 +1443,7 @@ impl Provider for ClaudeProvider {
 
     fn purge_project(&self, target_path: &str, dry_run: bool) -> ActionResult {
         let trimmed = target_path.trim();
-        if trimmed.is_empty() || trimmed.starts_with('-') || !Path::new(trimmed).is_absolute() {
+        if !is_valid_purge_cwd(trimmed) {
             return ActionResult::err("缺少可清理的项目路径或路径无效");
         }
         if !self.cli_root_consistent() {
@@ -2478,5 +2647,230 @@ exit 1
 
         assert!(provider.session_preview(&sess, 0).is_empty());
         assert!(provider.session_preview(&make_session("../bad", Some(jsonl)), 4).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_claude_root_purge_conflict_cwd_subagents_incomplete_cwds_and_tilde_config() {
+        // 1) Reject `/` in both resolve_project_purge_target and purge_project
+        let root = TempDir::new().unwrap();
+        let projects = root.path().join("projects");
+        let proj_root_cwd = projects.join("-root");
+        let proj_conflict = projects.join("-conflict");
+        let proj_symlink_alias = projects.join("-alias");
+        let proj_subagents = projects.join("-with-subagents");
+        fs::create_dir_all(&proj_root_cwd).unwrap();
+        fs::create_dir_all(&proj_conflict).unwrap();
+        fs::create_dir_all(&proj_symlink_alias).unwrap();
+        fs::create_dir_all(proj_subagents.join("subagents")).unwrap();
+        fs::create_dir_all(proj_subagents.join("main-sess").join("subagents")).unwrap();
+
+        fs::write(
+            proj_root_cwd.join("s1.jsonl"),
+            format!("{}\n", json!({"sessionId": "s1", "cwd": "/"})),
+        )
+        .unwrap();
+        assert_eq!(resolve_project_purge_target(&proj_root_cwd), None);
+
+        // Conflicting cwds across files in the same project dir -> None (stays read-only)
+        fs::write(
+            proj_conflict.join("a.jsonl"),
+            format!("{}\n", json!({"sessionId": "ca", "cwd": "/tmp/repo-a"})),
+        )
+        .unwrap();
+        fs::write(
+            proj_conflict.join("b.jsonl"),
+            format!("{}\n", json!({"sessionId": "cb", "cwd": "/tmp/repo-b"})),
+        )
+        .unwrap();
+        assert_eq!(resolve_project_purge_target(&proj_conflict), None);
+
+        // Same canonical cwd via symlink alias -> resolves consistently
+        let real_repo = TempDir::new().unwrap();
+        let alias_repo = root.path().join("repo-alias");
+        std::os::unix::fs::symlink(real_repo.path(), &alias_repo).unwrap();
+        fs::write(
+            proj_symlink_alias.join("a.jsonl"),
+            format!("{}\n", json!({"sessionId": "sa", "cwd": real_repo.path()})),
+        )
+        .unwrap();
+        fs::write(
+            proj_symlink_alias.join("b.jsonl"),
+            format!("{}\n", json!({"sessionId": "sb", "cwd": alias_repo})),
+        )
+        .unwrap();
+        assert!(resolve_project_purge_target(&proj_symlink_alias).is_some());
+
+        // 2) `subagents/` running guard in purge_project (both depth 1 and depth 2, ignoring symlinked subagents/)
+        let target_repo = TempDir::new().unwrap();
+        let target_repo_str = target_repo.path().to_string_lossy().into_owned();
+        let other_repo = TempDir::new().unwrap();
+        let other_repo_str = other_repo.path().to_string_lossy().into_owned();
+
+        fs::write(
+            proj_subagents.join("main.jsonl"),
+            format!("{}\n", json!({"sessionId": "main-sess", "cwd": target_repo_str})),
+        )
+        .unwrap();
+        fs::write(
+            proj_subagents.join("subagents").join("sub1.jsonl"),
+            format!("{}\n", json!({"sessionId": "sub-depth1"})),
+        )
+        .unwrap();
+        fs::write(
+            proj_subagents
+                .join("main-sess")
+                .join("subagents")
+                .join("sub2.jsonl"),
+            format!("{}\n", json!({"sessionId": "sub-depth2"})),
+        )
+        .unwrap();
+
+        let outside_sub = TempDir::new().unwrap();
+        fs::write(
+            outside_sub.path().join("evil.jsonl"),
+            format!("{}\n", json!({"sessionId": "sub-symlinked"})),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside_sub.path(), proj_subagents.join("sub-link")).unwrap();
+
+        let ids = collect_project_session_ids(root.path(), &target_repo_str);
+        assert!(ids.contains("main-sess"));
+        assert!(ids.contains("sub-depth1"));
+        assert!(ids.contains("sub-depth2"));
+        assert!(!ids.contains("sub-symlinked"));
+
+        let bin_dir = TempDir::new().unwrap();
+        let mode_file = bin_dir.path().join("mode");
+        let env_log = bin_dir.path().join("env.log");
+        let purge_log = bin_dir.path().join("purge.log");
+        let fake_claude = write_executable_script(
+            &bin_dir,
+            "fake-claude-sec.sh",
+            &format!(
+                r#"#!/bin/sh
+mode=$(cat "{mode}")
+printf '%s|%s\n' "$1" "${{CLAUDE_CONFIG_DIR:-unset}}" >> "{env_log}"
+if [ "$1" = "agents" ] && [ "$2" = "--json" ]; then
+    if [ "$mode" = "sub2" ]; then
+        printf '[{{"sessionId":"sub-depth2","cwd":"{other_repo}"}}]\n'
+        exit 0
+    fi
+    if [ "$mode" = "incomplete_cwd" ]; then
+        printf '[{{"cwd":"{target_repo}"}}]\n'
+        exit 0
+    fi
+    if [ "$mode" = "full_other_sid_same_cwd" ]; then
+        printf '[{{"sessionId":"other-running-sid","cwd":"{target_repo}"}}]\n'
+        exit 0
+    fi
+    printf '[]\n'
+    exit 0
+fi
+if [ "$1" = "purge" ]; then
+    echo "$*" >> "{purge_log}"
+    exit 0
+fi
+exit 1
+"#,
+                mode = mode_file.display(),
+                env_log = env_log.display(),
+                purge_log = purge_log.display(),
+                other_repo = other_repo_str,
+                target_repo = target_repo_str,
+            ),
+        );
+
+        let cli_provider = ClaudeProvider::with_test_cli_config(
+            root.path().to_path_buf(),
+            Some(fake_claude.clone()),
+            Duration::from_secs(5),
+            true,
+        );
+        assert!(!cli_provider.purge_project("/", true).ok);
+        assert!(!cli_provider.purge_project("/", false).ok);
+
+        fs::write(&mode_file, "sub2").unwrap();
+        let sub_blocked = cli_provider.purge_project(&target_repo_str, false);
+        assert!(!sub_blocked.ok, "active subagent sessionId must block purge");
+        assert!(!purge_log.exists());
+
+        // 3) IncompleteOrFailed probe with active_cwds blocks deleting Unknown session in that cwd,
+        //    whereas FullValid matches by active_by_id only so an idle session in that cwd can delete.
+        let sess_unk_path = proj_subagents.join("unk-in-repo.jsonl");
+        let sess_idle_path = proj_subagents.join("idle-in-repo.jsonl");
+        fs::write(&sess_unk_path, b"{}").unwrap();
+        fs::write(&sess_idle_path, b"{}").unwrap();
+
+        let mut sess_unk = make_session("unk-in-repo", Some(sess_unk_path.clone()));
+        sess_unk.cwd = target_repo_str.clone();
+        sess_unk.runtime_state = SessionRuntimeState::Unknown;
+
+        let mut sess_idle = make_session("idle-in-repo", Some(sess_idle_path.clone()));
+        sess_idle.cwd = target_repo_str.clone();
+        sess_idle.runtime_state = SessionRuntimeState::Idle;
+
+        fs::write(&mode_file, "incomplete_cwd").unwrap();
+        let blocked_by_cwd = cli_provider.delete_session(&sess_unk, true);
+        assert!(
+            !blocked_by_cwd.ok,
+            "IncompleteOrFailed active_cwds must block deleting Unknown session in same cwd"
+        );
+        assert!(sess_unk_path.exists());
+
+        fs::write(&mode_file, "full_other_sid_same_cwd").unwrap();
+        let allowed_idle = cli_provider.delete_session(&sess_idle, true);
+        assert!(
+            allowed_idle.ok,
+            "FullValid must match by active_by_id only so idle session in same project can delete: {:?}",
+            allowed_idle.detail
+        );
+        assert!(!sess_idle_path.exists());
+
+        // 4) Symlinked `projects/` directory must be skipped by scan_projects_dir and rejected by validate_delete_target_path.
+        let sym_root = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(root.path().join("projects"), sym_root.path().join("projects"))
+            .unwrap();
+        let sym_provider =
+            ClaudeProvider::with_config(sym_root.path().to_path_buf(), None, Duration::from_secs(5));
+        assert!(sym_provider.discover_sessions(None, &noop_progress).sessions.is_empty());
+        let sym_del = sym_provider.delete_session(
+            &make_session(
+                "unk-in-repo",
+                Some(
+                    sym_root
+                        .path()
+                        .join("projects")
+                        .join("-with-subagents")
+                        .join("unk-in-repo.jsonl"),
+                ),
+            ),
+            true,
+        );
+        assert!(!sym_del.ok);
+
+        // 5) Tilde `CLAUDE_CONFIG_DIR` expands and passes expanded path to subprocesses and resume_env.
+        let mut tilde_provider = ClaudeProvider::from_test_env(
+            None,
+            Some(OsStr::new("~/.claude-tilde-test")),
+            Some(fake_claude),
+        );
+        tilde_provider.root = root.path().to_path_buf();
+        tilde_provider.cli_root_override = Some(root.path().to_path_buf());
+        assert_eq!(
+            tilde_provider.resume_env(),
+            vec![(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                root.path().to_path_buf()
+            )]
+        );
+        fs::write(&mode_file, "ok").unwrap();
+        let _ = fs::remove_file(&env_log);
+        let _ = tilde_provider.probe_claude_agents(Duration::from_secs(2));
+        let logged_env = fs::read_to_string(&env_log).unwrap();
+        assert!(
+            logged_env.contains(&format!("agents|{}", root.path().display())),
+            "expanded CLAUDE_CONFIG_DIR must be passed to claude subprocess: {logged_env}"
+        );
     }
 }

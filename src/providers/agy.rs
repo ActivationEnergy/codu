@@ -1,7 +1,7 @@
 use crate::fs_util::{
-    canonical_directory, data_size, for_each_bounded_line, human_size, is_safe_session_id,
-    normalize_text, operation_timeout, parse_timestamp, read_bounded_preview_lines,
-    strip_ansi_csi,
+    canonical_directory, data_size, ensure_real_dir, for_each_bounded_line, human_size,
+    is_absolute_or_tilde, is_safe_session_id, normalize_text, operation_timeout, parse_timestamp,
+    read_bounded_preview_lines, sanitize_single_line, strip_ansi_escapes,
 };
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, PreviewMessage, ProviderCapabilities, ProviderKind,
@@ -214,9 +214,10 @@ fn clean_user_content(raw: &str) -> String {
 }
 
 fn valid_existing_dir(candidate: &str) -> Option<String> {
-    let trimmed = candidate
-        .trim()
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+    let sanitized = sanitize_single_line(candidate);
+    let trimmed = sanitized
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -543,7 +544,7 @@ fn parse_agy_list_row(line: &str) -> Option<AgyListRow> {
 }
 
 fn parse_agy_list_output(raw_stdout: &str) -> AgyListParse {
-    let clean = strip_ansi_csi(raw_stdout);
+    let clean = strip_ansi_escapes(raw_stdout);
     let trimmed = clean.trim();
     if trimmed == "No saved conversations found." {
         return AgyListParse::EmptyValid;
@@ -633,7 +634,7 @@ fn probe_agy_conversations(bin: &Path, timeout: Duration) -> AgyListParse {
         let detail = if !out.stderr.trim().is_empty() {
             normalize_text(&out.stderr)
         } else if !out.stdout.trim().is_empty() {
-            normalize_text(&strip_ansi_csi(&out.stdout))
+            normalize_text(&strip_ansi_escapes(&out.stdout))
         } else {
             format!("退出码 {}", out.exit_code.unwrap_or(-1))
         };
@@ -655,15 +656,9 @@ struct ConversationsScan {
 }
 
 fn scan_conversations_dir(convs_dir: &Path) -> io::Result<ConversationsScan> {
-    let dir_meta = fs::symlink_metadata(convs_dir)?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "conversations 目录不能为符号链接或非目录",
-        ));
-    }
+    let real_convs_dir = ensure_real_dir(convs_dir)?;
 
-    let entries = fs::read_dir(convs_dir)?;
+    let entries = fs::read_dir(&real_convs_dir)?;
     let mut all_stems = HashSet::new();
     let mut valid_sessions = HashMap::new();
     let mut complete = true;
@@ -673,26 +668,31 @@ fn scan_conversations_dir(convs_dir: &Path) -> io::Result<ConversationsScan> {
             complete = false;
             continue;
         };
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let entry_name = entry.file_name();
+        if let Some(stem) = entry_name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".pb"))
+            .filter(|s| !s.is_empty())
+        {
+            all_stems.insert(stem.to_string());
+        }
+        let real_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&real_path) else {
             complete = false;
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Some(stem) = entry_name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".pb"))
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        let Some(stem) = file_name.strip_suffix(".pb") else {
-            continue;
-        };
-        if stem.is_empty() {
-            continue;
-        }
-        all_stems.insert(stem.to_string());
         if !stem.contains('.') && is_safe_session_id(stem) {
-            valid_sessions.insert(stem.to_string(), (path, meta));
+            valid_sessions.insert(stem.to_string(), (convs_dir.join(&entry_name), meta));
         }
     }
 
@@ -711,13 +711,10 @@ struct BrainEntry {
 }
 
 fn scan_brain_dir(brain_dir: &Path, progress: &dyn Fn(String)) -> HashMap<String, BrainEntry> {
-    let Ok(dir_meta) = fs::symlink_metadata(brain_dir) else {
+    let Ok(real_brain_dir) = ensure_real_dir(brain_dir) else {
         return HashMap::new();
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return HashMap::new();
-    }
-    let Ok(entries) = fs::read_dir(brain_dir) else {
+    let Ok(entries) = fs::read_dir(&real_brain_dir) else {
         return HashMap::new();
     };
 
@@ -728,8 +725,8 @@ fn scan_brain_dir(brain_dir: &Path, progress: &dyn Fn(String)) -> HashMap<String
         let Ok(entry) = entry_res else {
             continue;
         };
-        let conv_dir = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&conv_dir) else {
+        let real_conv_dir = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&real_conv_dir) else {
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -743,7 +740,8 @@ fn scan_brain_dir(brain_dir: &Path, progress: &dyn Fn(String)) -> HashMap<String
         checked += 1;
         progress(format!("正在扫描 AGY brain/，已检查 {checked} 个会话"));
 
-        let transcript_path = select_transcript_path(&conv_dir);
+        let conv_dir = brain_dir.join(entry.file_name());
+        let transcript_path = select_transcript_path(&real_conv_dir);
         let info = transcript_path
             .as_deref()
             .map(parse_transcript)
@@ -875,11 +873,11 @@ impl AgyProvider {
             return ActionResult::err("目标目录名与会话 ID 不一致，拒绝删除");
         }
 
-        let Ok(expected_parent) = self.root.join("brain").canonicalize() else {
+        let Ok(expected_parent) = ensure_real_dir(&self.root.join("brain")) else {
             return ActionResult::err("无法解析 AGY brain 目录");
         };
 
-        let actual_parent = path.parent().and_then(|p| p.canonicalize().ok());
+        let actual_parent = path.parent().and_then(|p| ensure_real_dir(p).ok());
         if actual_parent.as_ref() != Some(&expected_parent) {
             return ActionResult::err("目标路径不在 AGY brain/ 目录内，拒绝删除");
         }
@@ -1052,7 +1050,7 @@ impl AgyProvider {
             let output = if !out.stderr.trim().is_empty() {
                 normalize_text(&out.stderr)
             } else {
-                normalize_text(&strip_ansi_csi(&out.stdout))
+                normalize_text(&strip_ansi_escapes(&out.stdout))
             };
             let detail = if output.is_empty() {
                 format!(
@@ -1083,11 +1081,11 @@ impl AgyProvider {
 
         let brain_dir = self.root.join("brain");
         let brain_conv = brain_dir.join(&session.session_id);
-        if let Ok(meta) = fs::symlink_metadata(&brain_conv)
+        if let Ok(expected_brain_parent) = ensure_real_dir(&brain_dir)
+            && let Ok(meta) = fs::symlink_metadata(&brain_conv)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
-            && let Ok(expected_brain_parent) = brain_dir.canonicalize()
-            && brain_conv.parent().and_then(|p| p.canonicalize().ok()).as_ref()
+            && brain_conv.parent().and_then(|p| ensure_real_dir(p).ok()).as_ref()
                 == Some(&expected_brain_parent)
         {
             let (raw_size, complete) = data_size(&brain_conv, &mut HashSet::new());
@@ -1149,18 +1147,44 @@ impl Provider for AgyProvider {
         let convs_dir = self.root.join("conversations");
         let brain_dir = self.root.join("brain");
 
-        let convs_scan = match scan_conversations_dir(&convs_dir) {
-            Ok(scan) => scan,
-            Err(_) => ConversationsScan {
-                all_stems: HashSet::new(),
-                valid_sessions: HashMap::new(),
-                complete: true,
-            },
+        let (convs_scan, convs_dir_usable, convs_scan_note) = match scan_conversations_dir(&convs_dir)
+        {
+            Ok(scan) => {
+                let note = if scan.complete {
+                    None
+                } else {
+                    Some("conversations/ 目录扫描不完整，已禁用官方删除".to_string())
+                };
+                (scan, true, note)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (
+                ConversationsScan {
+                    all_stems: HashSet::new(),
+                    valid_sessions: HashMap::new(),
+                    complete: true,
+                },
+                true,
+                None,
+            ),
+            Err(err) => (
+                ConversationsScan {
+                    all_stems: HashSet::new(),
+                    valid_sessions: HashMap::new(),
+                    complete: false,
+                },
+                false,
+                Some(format!(
+                    "无法安全读取 conversations/ 目录（{err}），已禁用官方删除与孤儿判定"
+                )),
+            ),
         };
 
         let mut brain_map = scan_brain_dir(&brain_dir, progress);
 
-        let mut fallback_note: Option<String> = None;
+        let mut fallback_notes: Vec<String> = Vec::new();
+        if let Some(note) = convs_scan_note {
+            fallback_notes.push(note);
+        }
         let mut cli_healthy = false;
         let mut cli_rows: HashMap<String, AgyListRow> = HashMap::new();
         let mut cli_all_ids: HashSet<String> = HashSet::new();
@@ -1168,7 +1192,7 @@ impl Provider for AgyProvider {
 
         if !convs_scan.valid_sessions.is_empty() {
             if !self.cli_root_consistent() {
-                fallback_note = Some(
+                fallback_notes.push(
                     "AGY 数据目录与 agy 默认根目录不一致，已禁用官方列表与删除".to_string(),
                 );
             } else if let Some(ref bin) = self.bin {
@@ -1192,13 +1216,18 @@ impl Provider for AgyProvider {
                         running_ids = partial_running;
                         cli_all_ids = partial_rows.keys().cloned().collect();
                         cli_rows = partial_rows;
-                        fallback_note = Some(reason);
+                        fallback_notes.push(reason);
                     }
                 }
             } else {
-                fallback_note = Some("未找到 agy 命令，无法探测实时运行状态".to_string());
+                fallback_notes.push("未找到 agy 命令，无法探测实时运行状态".to_string());
             }
         }
+        let fallback_note = if fallback_notes.is_empty() {
+            None
+        } else {
+            Some(fallback_notes.join("；"))
+        };
 
         let mut sessions = Vec::new();
         let can_resume_normal = self.cli_root_consistent();
@@ -1206,13 +1235,15 @@ impl Provider for AgyProvider {
 
         for (id, (pb_path, pb_meta)) in convs_scan.valid_sessions {
             let brain = brain_map.remove(&id);
-            let cwd = brain
-                .as_ref()
-                .and_then(|b| b.info.cwd.clone())
-                .unwrap_or_default();
+            let cwd = sanitize_single_line(
+                brain
+                    .as_ref()
+                    .and_then(|b| b.info.cwd.as_deref())
+                    .unwrap_or_default(),
+            );
 
             if let Some(target_dir) = dir_ref
-                && (cwd.is_empty() || canonical_directory(Path::new(&cwd)) != target_dir)
+                && (!is_absolute_or_tilde(&cwd) || canonical_directory(Path::new(&cwd)) != target_dir)
             {
                 continue;
             }
@@ -1261,8 +1292,11 @@ impl Provider for AgyProvider {
 
             let prefix_collision = has_prefix_collision(&id, &convs_scan.all_stems)
                 || has_prefix_collision(&id, &cli_all_ids);
-            let has_official_delete =
-                can_use_cli && cli_healthy && listed_by_cli && !prefix_collision;
+            let has_official_delete = convs_scan.complete
+                && can_use_cli
+                && cli_healthy
+                && listed_by_cli
+                && !prefix_collision;
 
             let brain_title = brain.as_ref().and_then(|b| b.info.title.clone());
             let title = cli_row
@@ -1304,16 +1338,18 @@ impl Provider for AgyProvider {
         }
 
         for (id, b) in brain_map {
-            let pb_candidate = convs_dir.join(format!("{id}.pb"));
-            if !fs::symlink_metadata(&pb_candidate)
-                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-            {
-                continue;
+            if convs_dir_usable {
+                let pb_candidate = convs_dir.join(format!("{id}.pb"));
+                if !fs::symlink_metadata(&pb_candidate)
+                    .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
             }
 
-            let cwd = b.info.cwd.unwrap_or_default();
+            let cwd = sanitize_single_line(b.info.cwd.as_deref().unwrap_or_default());
             if let Some(target_dir) = dir_ref
-                && (cwd.is_empty() || canonical_directory(Path::new(&cwd)) != target_dir)
+                && (!is_absolute_or_tilde(&cwd) || canonical_directory(Path::new(&cwd)) != target_dir)
             {
                 continue;
             }
@@ -1338,15 +1374,31 @@ impl Provider for AgyProvider {
                 .or_else(|| b.dir_meta.modified().ok().map(DateTime::<Utc>::from))
                 .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
 
+            let (state, status, runtime_state, has_local_delete) = if convs_dir_usable {
+                (
+                    "orphan".to_string(),
+                    "orphan".to_string(),
+                    SessionRuntimeState::Orphan,
+                    true,
+                )
+            } else {
+                (
+                    "local".to_string(),
+                    "unknown".to_string(),
+                    SessionRuntimeState::Unknown,
+                    false,
+                )
+            };
+
             sessions.push(Session {
                 source: ProviderKind::Agy,
                 updated,
-                state: "orphan".to_string(),
-                status: "orphan".to_string(),
-                runtime_state: SessionRuntimeState::Orphan,
+                state,
+                status,
+                runtime_state,
                 can_resume: false,
                 has_official_delete: false,
-                has_local_delete: true,
+                has_local_delete,
                 is_current_dir: false,
                 session_id: id,
                 size_bytes,
@@ -1428,7 +1480,10 @@ impl Provider for AgyProvider {
         if max_messages == 0 || !is_safe_session_id(&session.session_id) {
             return Vec::new();
         }
-        let conv_dir = self.root.join("brain").join(&session.session_id);
+        let Ok(real_brain) = ensure_real_dir(&self.root.join("brain")) else {
+            return Vec::new();
+        };
+        let conv_dir = real_brain.join(&session.session_id);
         let Ok(meta) = fs::symlink_metadata(&conv_dir) else {
             return Vec::new();
         };
@@ -2643,5 +2698,95 @@ exit 1
             ..session
         };
         assert!(provider.session_preview(&unsafe_sess, 4).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_agy_symlink_conversations_non_orphan_and_symlink_pb_prefix_collision() {
+        // 1) Symlinked `conversations/` must NOT promote `brain/<id>` to Orphan and must remain non-deletable.
+        let root = TempDir::new().unwrap();
+        let outside_convs = TempDir::new().unwrap();
+        fs::write(outside_convs.path().join("live-1.pb"), b"live").unwrap();
+        std::os::unix::fs::symlink(outside_convs.path(), root.path().join("conversations"))
+            .unwrap();
+
+        let brain = root.path().join("brain");
+        fs::create_dir_all(brain.join("live-1")).unwrap();
+
+        let provider = AgyProvider::with_config(root.path().to_path_buf(), None);
+        let disc = provider.discover_sessions(None, &noop_progress);
+        assert!(disc.fallback_note.is_some());
+        assert_eq!(disc.sessions.len(), 1);
+        let s = &disc.sessions[0];
+        assert_eq!(s.session_id, "live-1");
+        assert_eq!(s.runtime_state, SessionRuntimeState::Unknown);
+        assert_ne!(s.state, "orphan");
+        assert!(!s.has_official_delete);
+        assert!(!s.has_local_delete);
+        assert!(!s.can_resume);
+
+        // 2) Symlinked `.backup.pb` entry in `conversations/` still participates in prefix collision!
+        let root2 = TempDir::new().unwrap();
+        let convs2 = root2.path().join("conversations");
+        fs::create_dir_all(&convs2).unwrap();
+        let outside_pb = TempDir::new().unwrap();
+        let outside_file = outside_pb.path().join("backup.pb");
+        fs::write(&outside_file, b"backup").unwrap();
+        fs::write(convs2.join("uuid-1.pb"), b"main").unwrap();
+        std::os::unix::fs::symlink(&outside_file, convs2.join("uuid-1.backup.pb")).unwrap();
+
+        let bin_dir = TempDir::new().unwrap();
+        let clean_called = bin_dir.path().join("clean-called");
+        let fake_agy = write_executable_script(
+            &bin_dir,
+            "fake-agy-symlink-pb.sh",
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "conversations" ] && [ "$2" = "list" ]; then
+    printf "ID      SIZE  MODIFIED          STATUS  TITLE\n"
+    printf "uuid-1  10 B  2026-12-14 10:00  idle    target\n"
+    exit 0
+fi
+if [ "$1" = "conversations" ] && [ "$2" = "clean" ]; then
+    touch "{clean_called}"
+    exit 0
+fi
+exit 1
+"#,
+                clean_called = clean_called.display()
+            ),
+        );
+        let provider2 = AgyProvider::with_test_cli_config(
+            root2.path().to_path_buf(),
+            Some(fake_agy),
+            Duration::from_secs(5),
+            true,
+        );
+        let disc2 = provider2.discover_sessions(None, &noop_progress);
+        assert_eq!(disc2.sessions.len(), 1);
+        assert_eq!(disc2.sessions[0].session_id, "uuid-1");
+        assert!(
+            !disc2.sessions[0].has_official_delete,
+            "symlinked .pb prefix collision must block official delete"
+        );
+        let del_res = provider2.delete_session(&disc2.sessions[0], false);
+        assert!(!del_res.ok);
+        assert!(!clean_called.exists());
+
+        // 3) Symlinked `brain/` directory must be refused by delete_orphan_brain_dir.
+        let root3 = TempDir::new().unwrap();
+        let outside_brain = TempDir::new().unwrap();
+        let victim = outside_brain.path().join("orphan-victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), b"important").unwrap();
+        std::os::unix::fs::symlink(outside_brain.path(), root3.path().join("brain")).unwrap();
+        let provider3 = AgyProvider::with_config(root3.path().to_path_buf(), None);
+        let orphan_sess = make_orphan_session(
+            "orphan-victim",
+            Some(root3.path().join("brain").join("orphan-victim")),
+        );
+        let brain_del = provider3.delete_session(&orphan_sess, true);
+        assert!(!brain_del.ok);
+        assert!(victim.join("keep.txt").exists());
     }
 }

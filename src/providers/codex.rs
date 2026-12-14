@@ -1,14 +1,15 @@
 use crate::fs_util::{
-    canonical_directory, data_size, for_each_bounded_line, human_size, is_safe_session_id,
-    normalize_text, operation_timeout, parse_timestamp, read_bounded_preview_lines,
-    sqlite_free_bytes,
+    canonical_directory, data_size, ensure_real_dir, for_each_bounded_line, human_size,
+    is_absolute_or_tilde, is_safe_session_id, normalize_text, operation_timeout, parse_timestamp,
+    read_bounded_preview_lines, sanitize_single_line, sqlite_free_bytes,
 };
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, PreviewMessage, ProviderCapabilities, ProviderKind,
     Session, SessionRuntimeState,
 };
 use crate::providers::{
-    Provider, collect_preview_messages, format_secs, reprobe_timeout, run_noninteractive_command,
+    Provider, collect_preview_messages, format_secs, reprobe_timeout, resolve_binary,
+    resolve_home_root, run_noninteractive_command_with_env,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
@@ -20,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -54,6 +55,8 @@ const INJECTED_USER_PREFIXES: &[&str] = &[
 const SHARED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_RING_CAP: usize = 100;
 const JSONL_SCAN_MAX_LINE_BYTES: usize = 512 * 1024;
+const MAX_APP_SERVER_PAGES: usize = 500;
+const APP_SERVER_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 const DATA_DESCRIPTIONS: &[(&str, (&str, &str))] = &[
     (
@@ -111,71 +114,12 @@ fn is_numbered_sqlite(name: &str, prefix: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-}
-
-fn expand_tilde(path: &Path) -> PathBuf {
-    let mut comps = path.components();
-    if let Some(Component::Normal(first)) = comps.next()
-        && first == "~"
-        && let Some(home) = home_dir()
-    {
-        let mut expanded = home;
-        for comp in comps {
-            expanded.push(comp);
-        }
-        return expanded;
-    }
-    path.to_path_buf()
-}
-
-fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{binary}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 /// Error returned when the local Codex app-server cannot serve a request.
 #[derive(Debug, Clone)]
 struct AppServerError {
     message: String,
     rpc_code: Option<i64>,
+    is_connection_refused: bool,
 }
 
 impl AppServerError {
@@ -183,6 +127,15 @@ impl AppServerError {
         Self {
             message: message.into(),
             rpc_code: None,
+            is_connection_refused: false,
+        }
+    }
+
+    fn connection_refused(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            rpc_code: None,
+            is_connection_refused: true,
         }
     }
 
@@ -198,6 +151,7 @@ impl AppServerError {
         Self {
             message: format!("{method}: {detail}"),
             rpc_code,
+            is_connection_refused: false,
         }
     }
 
@@ -231,8 +185,8 @@ enum Transport {
         child: Child,
         stdin: Option<ChildStdin>,
         stdout_rx: Receiver<Option<String>>,
-        stdout_thread: Option<JoinHandle<()>>,
-        stderr_thread: Option<JoinHandle<()>>,
+        stdout_done_rx: Option<Receiver<()>>,
+        stderr_done_rx: Option<Receiver<()>>,
     },
 }
 
@@ -246,8 +200,14 @@ impl AppServerClient {
         let handshake_timeout = timeout.min(SHARED_HANDSHAKE_TIMEOUT);
         let handshake_deadline = Instant::now() + handshake_timeout;
 
-        let stream = UnixStream::connect(socket_path)
-            .map_err(|err| AppServerError::new(format!("shared WebSocket connection: {err}")))?;
+        let stream = UnixStream::connect(socket_path).map_err(|err| {
+            let msg = format!("shared WebSocket connection: {err}");
+            if err.kind() == ErrorKind::ConnectionRefused {
+                AppServerError::connection_refused(msg)
+            } else {
+                AppServerError::new(msg)
+            }
+        })?;
 
         let remaining = Self::remaining_until(handshake_deadline, "shared service handshake timed out")?;
         let _ = stream.set_read_timeout(Some(remaining));
@@ -279,9 +239,10 @@ impl AppServerClient {
     }
 
     /// Spawn a temporary `codex app-server` child process over stdio and perform the JSON-RPC handshake.
-    fn connect_stdio(bin: &Path, timeout: Duration) -> Result<Self, AppServerError> {
+    fn connect_stdio(bin: &Path, codex_home: &Path, timeout: Duration) -> Result<Self, AppServerError> {
         let mut child = Command::new(bin)
             .arg("app-server")
+            .env("CODEX_HOME", codex_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -293,7 +254,8 @@ impl AppServerClient {
         let stderr = child.stderr.take();
 
         let (stdout_tx, stdout_rx) = mpsc::channel::<Option<String>>();
-        let stdout_thread = thread::Builder::new()
+        let (stdout_done_tx, stdout_done_rx) = mpsc::channel::<()>();
+        let stdout_spawned = thread::Builder::new()
             .name("codu-app-server-stdout".to_string())
             .spawn(move || {
                 if let Some(stream) = stdout {
@@ -313,12 +275,14 @@ impl AppServerClient {
                     }
                 }
                 let _ = stdout_tx.send(None);
+                let _ = stdout_done_tx.send(());
             })
-            .ok();
+            .is_ok();
 
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
         let stderr_buf = Arc::clone(&stderr_lines);
-        let stderr_thread = thread::Builder::new()
+        let (stderr_done_tx, stderr_done_rx) = mpsc::channel::<()>();
+        let stderr_spawned = thread::Builder::new()
             .name("codu-app-server-stderr".to_string())
             .spawn(move || {
                 if let Some(stream) = stderr {
@@ -342,16 +306,17 @@ impl AppServerClient {
                         }
                     }
                 }
+                let _ = stderr_done_tx.send(());
             })
-            .ok();
+            .is_ok();
 
         let mut client = Self {
             transport: Transport::Stdio {
                 child,
                 stdin,
                 stdout_rx,
-                stdout_thread,
-                stderr_thread,
+                stdout_done_rx: stdout_spawned.then_some(stdout_done_rx),
+                stderr_done_rx: stderr_spawned.then_some(stderr_done_rx),
             },
             next_id: 0,
             timeout,
@@ -571,8 +536,8 @@ impl AppServerClient {
             Transport::Stdio {
                 child,
                 stdin,
-                stdout_thread,
-                stderr_thread,
+                stdout_done_rx,
+                stderr_done_rx,
                 ..
             } => {
                 // Close stdin first to signal EOF to the child process.
@@ -603,11 +568,14 @@ impl AppServerClient {
                     }
                 }
 
-                if let Some(handle) = stdout_thread.take() {
-                    let _ = handle.join();
+                let drain_deadline = Instant::now() + APP_SERVER_DRAIN_GRACE;
+                if let Some(rx) = stdout_done_rx.take() {
+                    let rem = drain_deadline.saturating_duration_since(Instant::now());
+                    let _ = rx.recv_timeout(rem);
                 }
-                if let Some(handle) = stderr_thread.take() {
-                    let _ = handle.join();
+                if let Some(rx) = stderr_done_rx.take() {
+                    let rem = drain_deadline.saturating_duration_since(Instant::now());
+                    let _ = rx.recv_timeout(rem);
                 }
             }
         }
@@ -663,7 +631,8 @@ fn session_from_thread(
     if !is_safe_session_id(session_id) {
         return None;
     }
-    let cwd = thread.get("cwd").and_then(Value::as_str)?;
+    let raw_cwd = thread.get("cwd").and_then(Value::as_str)?;
+    let cwd = sanitize_single_line(raw_cwd);
     let updated_at = thread.get("updatedAt").and_then(Value::as_i64)?;
     let updated = DateTime::<Utc>::from_timestamp(updated_at, 0)?;
 
@@ -693,7 +662,7 @@ fn session_from_thread(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
     let title = name.or(preview).unwrap_or("（无名称或简介）");
-    let status = status_name(thread.get("status"));
+    let status = sanitize_single_line(&status_name(thread.get("status")));
     let runtime_state = map_codex_runtime_state(state, &status, is_shared);
 
     Some(Session {
@@ -710,7 +679,7 @@ fn session_from_thread(
         size_bytes,
         size_error,
         title: normalize_text(title),
-        cwd: cwd.to_string(),
+        cwd,
         path,
     })
 }
@@ -724,6 +693,7 @@ fn list_app_server_pages(
 ) -> Result<Vec<Session>, AppServerError> {
     let mut sessions = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut page: usize = 0;
     let label = if state == "archived" {
         "已归档"
@@ -733,6 +703,11 @@ fn list_app_server_pages(
 
     loop {
         page += 1;
+        if page > MAX_APP_SERVER_PAGES {
+            return Err(AppServerError::new(format!(
+                "thread/list: exceeded max page limit ({MAX_APP_SERVER_PAGES})"
+            )));
+        }
         progress(format!(
             "正在读取{label}会话：第 {page} 页，已读取 {} 个",
             sessions.len()
@@ -751,12 +726,6 @@ fn list_app_server_pages(
         params.insert("sortKey".to_string(), json!("updated_at"));
         params.insert("sortDirection".to_string(), json!("desc"));
         params.insert("sourceKinds".to_string(), json!(APP_SERVER_SOURCE_KINDS));
-        if let Some(dir) = directory {
-            params.insert(
-                "cwd".to_string(),
-                Value::String(dir.to_string_lossy().into_owned()),
-            );
-        }
 
         let result = client.request("thread/list", Value::Object(params), None)?;
         let Some(Value::Array(data)) = result.get("data") else {
@@ -769,12 +738,25 @@ fn list_app_server_pages(
             if let Value::Object(thread) = value
                 && let Some(session) = session_from_thread(thread, state, is_shared)
             {
+                if let Some(target_dir) = directory
+                    && (!is_absolute_or_tilde(&session.cwd)
+                        || canonical_directory(Path::new(&session.cwd)) != target_dir)
+                {
+                    continue;
+                }
                 sessions.push(session);
             }
         }
 
         match result.get("nextCursor").and_then(Value::as_str) {
-            Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
+            Some(next) if !next.is_empty() => {
+                if !seen_cursors.insert(next.to_string()) {
+                    return Err(AppServerError::new(format!(
+                        "thread/list: repeated pagination cursor {next:?}"
+                    )));
+                }
+                cursor = Some(next.to_string());
+            }
             _ => break,
         }
     }
@@ -1111,21 +1093,9 @@ pub struct CodexProvider {
 impl CodexProvider {
     /// Construct a `CodexProvider` from environment variables (`CODEX_HOME`, `CODEX_BIN`, `CODU_TIMEOUT`).
     pub fn from_env() -> Self {
-        let root = match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-            Some(val) => expand_tilde(Path::new(&val)),
-            None => home_dir()
-                .map(|h| h.join(".codex"))
-                .unwrap_or_else(|| PathBuf::from(".codex")),
-        };
-
-        let bin = std::env::var_os("CODEX_BIN")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| find_in_path("codex"));
-
         Self {
-            root,
-            bin,
+            root: resolve_home_root("CODEX_HOME", &[".codex"]),
+            bin: resolve_binary("CODEX_BIN", "codex"),
             timeout: operation_timeout(),
         }
     }
@@ -1178,10 +1148,10 @@ impl CodexProvider {
         for (relative, state) in [("sessions", "active"), ("archived_sessions", "archived")] {
             let session_dir = self.root.join(relative);
             progress(format!("正在扫描 {relative}/，已检查 {checked} 个文件"));
-            if !session_dir.is_dir() {
+            let Ok(real_dir) = ensure_real_dir(&session_dir) else {
                 continue;
-            }
-            for path in collect_jsonl_files(&session_dir) {
+            };
+            for path in collect_jsonl_files(&real_dir) {
                 checked += 1;
                 progress(format!("正在扫描 {relative}/，已检查 {checked} 个文件"));
                 let (Some(meta), intro, updated) = read_session_jsonl(&path) else {
@@ -1194,13 +1164,14 @@ impl CodexProvider {
                 else {
                     continue;
                 };
-                let raw_cwd = meta
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let cwd = sanitize_single_line(
+                    meta.get("cwd")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
 
                 if let Some(target_dir) = directory
-                    && (raw_cwd.is_empty() || canonical_directory(Path::new(raw_cwd)) != target_dir)
+                    && (!is_absolute_or_tilde(&cwd) || canonical_directory(Path::new(&cwd)) != target_dir)
                 {
                     continue;
                 }
@@ -1236,7 +1207,7 @@ impl CodexProvider {
                     size_bytes: Some(file_meta.len()),
                     size_error: None,
                     title,
-                    cwd: raw_cwd.to_string(),
+                    cwd,
                     path: Some(path),
                 };
 
@@ -1258,7 +1229,13 @@ impl CodexProvider {
         let Some(ref bin) = self.bin else {
             return ActionResult::err("找不到 codex 命令");
         };
-        let out = match run_noninteractive_command(bin, args, self.timeout) {
+        let env_overrides = [("CODEX_HOME", self.root.as_os_str())];
+        let out = match run_noninteractive_command_with_env(
+            bin,
+            args,
+            &env_overrides,
+            self.timeout,
+        ) {
             Ok(out) => out,
             Err(err) => return ActionResult::err(err),
         };
@@ -1278,6 +1255,61 @@ impl CodexProvider {
                 output
             };
             ActionResult::err(detail)
+        }
+    }
+
+    fn connect_shared_for_action(&self) -> Result<Option<AppServerClient>, String> {
+        let socket_path = self.shared_socket_path();
+        let socket_present = match fs::symlink_metadata(&socket_path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        if !socket_present {
+            return Ok(None);
+        }
+        match AppServerClient::connect_shared(&socket_path, self.timeout) {
+            Ok(client) => Ok(Some(client)),
+            Err(err) if err.is_connection_refused => Ok(None),
+            Err(err) => Err(format!(
+                "无法连接共享 Codex 服务（已中止 CLI 降级）：{}",
+                normalize_text(&err.to_string())
+            )),
+        }
+    }
+
+    fn ensure_shared_thread_not_running(
+        &self,
+        client: &mut AppServerClient,
+        session_id: &str,
+        abort_msg: &str,
+    ) -> Result<(), String> {
+        let read_params = json!({
+            "threadId": session_id,
+            "includeTurns": false,
+        });
+        match client.request(
+            "thread/read",
+            read_params,
+            Some(reprobe_timeout(self.timeout)),
+        ) {
+            Ok(result) => {
+                let status_val = result
+                    .get("thread")
+                    .and_then(|t| t.get("status"))
+                    .or_else(|| result.get("status"));
+                let live_status = status_name(status_val);
+                if live_status == "active" || live_status.starts_with("active:") {
+                    client.close(true);
+                    return Err(abort_msg.to_string());
+                }
+                Ok(())
+            }
+            Err(err) if err.is_method_not_found() => Ok(()),
+            Err(err) => {
+                client.close(false);
+                Err(normalize_text(&err.to_string()))
+            }
         }
     }
 }
@@ -1337,7 +1369,7 @@ impl Provider for CodexProvider {
         // Tier 2: Temporary stdio `codex app-server`.
         if let Some(ref bin) = self.bin {
             progress("共享连接不可用，正在启动独立 Codex 服务".to_string());
-            match AppServerClient::connect_stdio(bin, self.timeout) {
+            match AppServerClient::connect_stdio(bin, &self.root, self.timeout) {
                 Ok(mut client) => match self.query_app_server(&mut client, dir_ref, false, progress) {
                     Ok(sessions) => {
                         client.close(true);
@@ -1373,39 +1405,22 @@ impl Provider for CodexProvider {
             return ActionResult::err("会话正在运行，默认禁止删除");
         }
 
-        let socket_path = self.shared_socket_path();
-        let mut client = match AppServerClient::connect_shared(&socket_path, self.timeout) {
-            Ok(client) => client,
-            Err(_) => {
-                // Connect or handshake failed BEFORE sending `thread/delete`; safe to fall back.
+        let mut client = match self.connect_shared_for_action() {
+            Ok(Some(client)) => client,
+            Ok(None) => {
+                // Socket absent or stale (ConnectionRefused) BEFORE sending `thread/delete`; safe to fall back.
                 return self.run_codex_action(&["delete", "--force", &session.session_id]);
             }
+            Err(msg) => return ActionResult::err(msg),
         };
 
         // Pre-delete live status check on the shared socket before sending `thread/delete`.
-        let read_params = json!({
-            "threadId": session.session_id,
-            "includeTurns": false,
-        });
-        match client.request("thread/read", read_params, Some(reprobe_timeout(self.timeout))) {
-            Ok(result) => {
-                let status_val = result
-                    .get("thread")
-                    .and_then(|t| t.get("status"))
-                    .or_else(|| result.get("status"));
-                let live_status = status_name(status_val);
-                if live_status == "active" || live_status.starts_with("active:") {
-                    client.close(true);
-                    return ActionResult::err("会话正在运行，已中止删除");
-                }
-            }
-            Err(err) if err.is_method_not_found() => {
-                // Older app-server without `thread/read`; proceed to `thread/delete`.
-            }
-            Err(err) => {
-                client.close(false);
-                return ActionResult::err(normalize_text(&err.to_string()));
-            }
+        if let Err(msg) = self.ensure_shared_thread_not_running(
+            &mut client,
+            &session.session_id,
+            "会话正在运行，已中止删除",
+        ) {
+            return ActionResult::err(msg);
         }
 
         // Once connected and initialized, send `thread/delete` and NEVER retry via another
@@ -1430,6 +1445,20 @@ impl Provider for CodexProvider {
         if session.runtime_state == SessionRuntimeState::Running {
             return ActionResult::err("会话正在运行，默认禁止归档");
         }
+        match self.connect_shared_for_action() {
+            Ok(Some(mut client)) => {
+                if let Err(msg) = self.ensure_shared_thread_not_running(
+                    &mut client,
+                    &session.session_id,
+                    "会话正在运行，已中止归档",
+                ) {
+                    return ActionResult::err(msg);
+                }
+                client.close(true);
+            }
+            Ok(None) => {}
+            Err(msg) => return ActionResult::err(msg),
+        }
         let action = if session.state == "archived" {
             "unarchive"
         } else {
@@ -1450,6 +1479,10 @@ impl Provider for CodexProvider {
             "resume".to_string(),
             session.session_id.clone(),
         ])
+    }
+
+    fn resume_env(&self) -> Vec<(String, PathBuf)> {
+        vec![("CODEX_HOME".to_string(), self.root.clone())]
     }
 
     fn session_preview(&self, session: &Session, max_messages: usize) -> Vec<PreviewMessage> {
@@ -2691,5 +2724,312 @@ for raw in sys.stdin:
                 },
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_busy_socket_fails_closed_stale_falls_back_and_archive_guards() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::Builder::new()
+            .prefix("cb")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_dir = root.path().join("app-server-control");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("app-server-control.sock");
+
+        let cli_log = root.path().join("cli_calls.log");
+        let fake_cli = root.path().join("fake-codex.sh");
+        fs::write(
+            &fake_cli,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"${{CODEX_HOME:-unset}}\" \"$*\" >> \"{}\"\nexit 0\n",
+                cli_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_cli, perms).unwrap();
+
+        // 1) Busy shared socket (accepts connection, stalls handshake) -> BOTH delete & archive MUST fail closed!
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let busy_server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                thread::sleep(Duration::from_millis(450));
+                drop(stream);
+            }
+        });
+
+        let fast_provider = CodexProvider::with_config(
+            root.path().to_path_buf(),
+            Some(fake_cli.clone()),
+            Duration::from_millis(180),
+        );
+        let sess = Session {
+            source: ProviderKind::Codex,
+            updated: DateTime::<Utc>::from_timestamp(1733450000, 0).unwrap(),
+            state: "active".to_string(),
+            status: "idle".to_string(),
+            runtime_state: SessionRuntimeState::Idle,
+            can_resume: true,
+            has_official_delete: true,
+            has_local_delete: false,
+            is_current_dir: false,
+            session_id: "sess-busy".to_string(),
+            size_bytes: None,
+            size_error: None,
+            title: "t".to_string(),
+            cwd: "/repo".to_string(),
+            path: None,
+        };
+        let busy_del = fast_provider.delete_session(&sess, false);
+        assert!(!busy_del.ok);
+        let busy_arch = fast_provider.toggle_archive(&sess);
+        assert!(!busy_arch.ok);
+        assert!(
+            !cli_log.exists(),
+            "CLI fallback must NOT be invoked when shared socket exists and handshake fails/times out"
+        );
+        busy_server.join().unwrap();
+
+        // 2) Live shared socket reporting `active` on `thread/read` blocks `toggle_archive`,
+        //    while `idle` allows `toggle_archive` and passes `CODEX_HOME`.
+        let _ = fs::remove_file(&sock_path);
+        let listener2 = UnixListener::bind(&sock_path).unwrap();
+        let archive_guard_server = thread::spawn(move || {
+            for conn_idx in 0..2 {
+                let (stream, _) = listener2.accept().unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                while let Ok(msg) = ws.read() {
+                    let Message::Text(text) = msg else {
+                        if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                        continue;
+                    };
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = req.get("id").cloned();
+                    let resp = match method {
+                        "initialize" => Some(json!({"id": id, "result": {"ok": true}})),
+                        "initialized" => None,
+                        "thread/read" => {
+                            let st = if conn_idx == 0 {
+                                json!({"type": "active"})
+                            } else {
+                                json!({"type": "idle"})
+                            };
+                            Some(json!({"id": id, "result": {"thread": {"id": "s1", "status": st}}}))
+                        }
+                        _ => None,
+                    };
+                    if let Some(reply) = resp {
+                        let _ = ws.send(Message::Text(reply.to_string().into()));
+                    }
+                }
+            }
+        });
+
+        let provider = CodexProvider::with_config(
+            root.path().to_path_buf(),
+            Some(fake_cli),
+            Duration::from_secs(5),
+        );
+        assert!(!provider.toggle_archive(&sess).ok);
+        assert!(!cli_log.exists(), "archive must abort when thread/read reports active");
+
+        assert!(provider.toggle_archive(&sess).ok);
+        archive_guard_server.join().unwrap();
+        let calls_after_live = fs::read_to_string(&cli_log).unwrap();
+        assert_eq!(
+            calls_after_live.trim(),
+            format!("{}|archive sess-busy", root.path().display())
+        );
+
+        // 3) Stale socket file (`ConnectionRefused` after listener dropped) safely falls back to CLI with `CODEX_HOME`.
+        let stale_del = provider.delete_session(&sess, false);
+        assert!(stale_del.ok, "stale socket should fall back: {stale_del:?}");
+        let calls_after_stale = fs::read_to_string(&cli_log).unwrap();
+        assert!(
+            calls_after_stale.contains(&format!("{}|delete --force sess-busy", root.path().display())),
+            "calls={calls_after_stale}"
+        );
+        assert_eq!(
+            provider.resume_env(),
+            vec![("CODEX_HOME".to_string(), root.path().to_path_buf())]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_cursor_cycle_page_cap_canonical_dir_filter_and_codex_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+
+        // Create a symlink alias to `proj` to test canonical client-side directory filtering.
+        let alias = dir.path().join("proj-link");
+        std::os::unix::fs::symlink(&proj, &alias).unwrap();
+        let alias_str = alias.to_string_lossy().into_owned();
+
+        // 1) Cursor cycle + CODEX_HOME propagation + grandchild pipe non-hang on `codex app-server`.
+        let env_record = dir.path().join("app_server_env.txt");
+        let mode_file = dir.path().join("mode");
+        let script_path = dir.path().join("fake-codex-app.py");
+        fs::write(
+            &script_path,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+mode = open({mode:?}).read().strip()
+with open({env_record:?}, "w") as f:
+    f.write(os.environ.get("CODEX_HOME", "unset"))
+
+# Spawn detached grandchild holding stdout/stderr open on exit when mode == "pipe_leak"
+if mode == "pipe_leak":
+    subprocess.Popen(["sleep", "5"], stdout=sys.stdout, stderr=sys.stderr)
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"id": req_id, "result": {{"ok": True}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "initialized":
+        continue
+    elif method == "thread/list":
+        params = msg.get("params", {{}})
+        archived = params.get("archived", False)
+        cursor = params.get("cursor")
+        if mode == "cycle":
+            # Repeating cursor "loop-1" must terminate with AppServerError
+            res = {{"data": [], "nextCursor": "loop-1"}}
+        elif mode == "cap":
+            n = 0 if cursor is None else int(cursor) + 1
+            res = {{"data": [], "nextCursor": str(n)}}
+        else:
+            if archived:
+                res = {{"data": [], "nextCursor": None}}
+            else:
+                res = {{
+                    "data": [
+                        {{
+                            "id": "match-symlink",
+                            "cwd": {alias_str:?},
+                            "updatedAt": 1733450000,
+                            "path": None,
+                            "name": "Match",
+                            "status": {{"type": "idle"}}
+                        }},
+                        {{
+                            "id": "rel-dot",
+                            "cwd": ".",
+                            "updatedAt": 1733450001,
+                            "path": None,
+                            "name": "Relative Dot",
+                            "status": {{"type": "idle"}}
+                        }},
+                        {{
+                            "id": "ctrl-cwd",
+                            "cwd": "/tmp/a\t\x1b[31mb",
+                            "updatedAt": 1733450002,
+                            "path": None,
+                            "name": "Ctrl",
+                            "status": {{"type": "idle"}}
+                        }}
+                    ],
+                    "nextCursor": None
+                }}
+        sys.stdout.write(json.dumps({{"id": req_id, "result": res}}) + "\n")
+        sys.stdout.flush()
+"#,
+                mode = mode_file,
+                env_record = env_record,
+                alias_str = alias_str,
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).unwrap();
+
+        let provider = CodexProvider::with_config(
+            dir.path().to_path_buf(),
+            Some(script_path.clone()),
+            Duration::from_secs(5),
+        );
+
+        // Verify canonical directory filtering & CODEX_HOME & pipe_leak non-hang on close
+        fs::write(&mode_file, "pipe_leak").unwrap();
+        let start = Instant::now();
+        let disc = provider.discover_sessions(Some(Path::new(&proj_str)), &noop_progress);
+        let elapsed = start.elapsed();
+        assert!(disc.fallback_note.is_none(), "fallback={:?}", disc.fallback_note);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "AppServerClient::close must not hang on grandchild pipes (elapsed={elapsed:?})"
+        );
+        assert_eq!(disc.sessions.len(), 1);
+        assert_eq!(disc.sessions[0].session_id, "match-symlink");
+        assert_eq!(
+            fs::read_to_string(&env_record).unwrap(),
+            dir.path().to_string_lossy()
+        );
+
+        // Verify cwd sanitization at ingestion on unfiltered discovery
+        let all = provider.discover_sessions(None, &noop_progress);
+        let ctrl_sess = all.sessions.iter().find(|s| s.session_id == "ctrl-cwd").unwrap();
+        assert!(!ctrl_sess.cwd.contains('\t'));
+        assert!(!ctrl_sess.cwd.contains('\x1b'));
+
+        // Verify cursor cycle aborts quickly with error in fallback_note
+        fs::write(&mode_file, "cycle").unwrap();
+        let cycle_disc = provider.discover_sessions(None, &noop_progress);
+        let cycle_note = cycle_disc.fallback_note.unwrap_or_default();
+        assert!(
+            cycle_note.contains("repeated pagination cursor"),
+            "expected cursor cycle error, got: {cycle_note}"
+        );
+
+        // Verify >500 page cap aborts with error in fallback_note
+        fs::write(&mode_file, "cap").unwrap();
+        let cap_disc = provider.discover_sessions(None, &noop_progress);
+        let cap_note = cap_disc.fallback_note.unwrap_or_default();
+        assert!(
+            cap_note.contains("exceeded max page limit"),
+            "expected page limit error, got: {cap_note}"
+        );
+
+        // 2) Symlinked `sessions/` and `archived_sessions/` are skipped in local fallback.
+        let local_root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(
+            outside.path().join("s.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "timestamp": "2026-12-14T01:00:00Z",
+                    "type": "session_meta",
+                    "payload": {"id": "outside-sess", "cwd": proj_str}
+                })
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), local_root.path().join("sessions")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), local_root.path().join("archived_sessions"))
+            .unwrap();
+        let local_provider =
+            CodexProvider::with_config(local_root.path().to_path_buf(), None, Duration::from_secs(5));
+        let local_disc = local_provider.discover_sessions(None, &noop_progress);
+        assert!(local_disc.sessions.is_empty());
     }
 }
