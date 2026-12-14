@@ -68,14 +68,95 @@ pub fn data_size(path: &Path, seen: &mut HashSet<(u64, u64)>) -> (u64, bool) {
     (total, complete)
 }
 
-/// Read freelist bytes from the first 100 bytes of a SQLite database without following symlinks or touching WAL/SHM.
-pub fn sqlite_free_bytes(path: &Path) -> Option<u64> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
+/// Open a regular non-symlink file without following symlinks or blocking on special files.
+pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target must be a regular non-symlink file",
+        ));
     }
 
-    let mut file = File::open(path).ok()?;
+    #[cfg(target_os = "macos")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NONBLOCK: i32 = 0x0004;
+        const O_NOFOLLOW: i32 = 0x0100;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let file = File::open(path)?;
+
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened target is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target file changed during open",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Verify that `path` itself is an existing non-symlink directory and return its canonical path.
+pub fn ensure_real_dir(path: &Path) -> io::Result<PathBuf> {
+    let check_path = if path.parent().is_none() {
+        path.to_path_buf()
+    } else {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed.len() == raw.len() {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(trimmed)
+        }
+    };
+    let lmeta = fs::symlink_metadata(&check_path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target must be a non-symlink directory",
+        ));
+    }
+    let canon = fs::canonicalize(&check_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let cmeta = fs::symlink_metadata(&canon)?;
+        if !cmeta.is_dir() || (cmeta.dev(), cmeta.ino()) != (lmeta.dev(), lmeta.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory changed during verification",
+            ));
+        }
+    }
+    Ok(canon)
+}
+
+/// Return true when `path` is absolute or rooted at `~` (`~`, `~/...`, `~\...`).
+pub fn is_absolute_or_tilde(path: &str) -> bool {
+    Path::new(path).is_absolute()
+        || path == "~"
+        || path.starts_with("~/")
+        || path.starts_with("~\\")
+}
+
+/// Read freelist bytes from the first 100 bytes of a SQLite database without following symlinks or touching WAL/SHM.
+pub fn sqlite_free_bytes(path: &Path) -> Option<u64> {
+    let mut file = open_regular_nofollow(path).ok()?;
     let mut header = [0u8; 100];
     file.read_exact(&mut header).ok()?;
 
@@ -96,14 +177,14 @@ pub fn sqlite_free_bytes(path: &Path) -> Option<u64> {
     page_size.checked_mul(u64::from(freelist_count))
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
 }
 
-fn expand_tilde(path: &Path) -> PathBuf {
+pub(crate) fn expand_tilde(path: &Path) -> PathBuf {
     let mut comps = path.components();
     if let Some(Component::Normal(first)) = comps.next()
         && first == "~"
@@ -116,6 +197,44 @@ fn expand_tilde(path: &Path) -> PathBuf {
         return expanded;
     }
     path.to_path_buf()
+}
+
+pub(crate) fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{binary}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -243,9 +362,25 @@ pub fn compact_session_size_summary(sessions: &[Session]) -> String {
     }
 }
 
-/// Collapse whitespace so a prompt fits on one output row.
+/// Strip ANSI escapes, replace control characters with spaces, and trim outer whitespace
+/// (preserving internal spacing in paths such as `/My Folder/proj`).
+pub fn sanitize_single_line(value: &str) -> String {
+    let stripped = strip_ansi_escapes(value);
+    let cleaned: String = stripped
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    cleaned.trim().to_string()
+}
+
+/// Strip ANSI escapes, normalize control characters, and collapse whitespace so text fits on one output row.
 pub fn normalize_text(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+    let stripped = strip_ansi_escapes(value);
+    let cleaned: String = stripped
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Parse an ISO-8601 timestamp into UTC.
@@ -379,8 +514,9 @@ pub fn is_safe_session_id(id: &str) -> bool {
     matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
 }
 
-/// Strip ANSI CSI escape sequences (`ESC [ ... final`) while preserving surrounding UTF-8 text.
-pub fn strip_ansi_csi(input: &str) -> String {
+/// Strip ANSI CSI (`ESC [ ... final`) and OSC (`ESC ] ... (BEL | ESC \)`) escape sequences
+/// while preserving surrounding UTF-8 text.
+pub fn strip_ansi_escapes(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -398,12 +534,36 @@ pub fn strip_ansi_csi(input: &str) -> String {
             }
             i = j;
             last_copied = j;
+        } else if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b']') {
+            out.push_str(&input[last_copied..i]);
+            let mut j = i + 2;
+            while j < bytes.len() {
+                if bytes[j] == 0x07 {
+                    j += 1;
+                    break;
+                }
+                if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                    j += 2;
+                    break;
+                }
+                if matches!(bytes[j], b'\n' | b'\r') {
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            last_copied = j;
         } else {
             i += 1;
         }
     }
     out.push_str(&input[last_copied..]);
     out
+}
+
+/// Strip ANSI escape sequences (`ESC [ ...` CSI and `ESC ] ...` OSC) while preserving surrounding UTF-8 text.
+pub fn strip_ansi_csi(input: &str) -> String {
+    strip_ansi_escapes(input)
 }
 
 /// Stream lines from `path`, bounding per-line buffering at `max_line_bytes`.
@@ -418,7 +578,7 @@ pub fn for_each_bounded_line<F>(
 where
     F: FnMut(&[u8]) -> bool,
 {
-    let file = File::open(path)?;
+    let file = open_regular_nofollow(path)?;
     let mut reader = BufReader::new(file);
     let mut buf: Vec<u8> = Vec::new();
     let mut skipping = false;
@@ -523,16 +683,8 @@ fn collect_bounded_lines(
 /// (stepping back by at most one more `512 KiB` chunk if the first tail window yielded zero
 /// valid lines, capped at `1.25 MiB` total).
 pub fn read_bounded_preview_lines(path: &Path) -> io::Result<BoundedPreviewLines> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "preview target must be a regular non-symlink file",
-        ));
-    }
-
-    let file_len = meta.len();
-    let mut file = File::open(path)?;
+    let mut file = open_regular_nofollow(path)?;
+    let file_len = file.metadata()?.len();
 
     if file_len <= PREVIEW_SMALL_FILE_MAX_BYTES {
         let mut buf = Vec::with_capacity(file_len as usize);
@@ -615,19 +767,6 @@ pub fn session_table_layout(terminal_width: usize) -> SessionTableLayout {
         updated_width,
         title_width: usable,
         cwd_width: 0,
-    }
-}
-
-/// Compute `(title_width, cwd_width)` for the multi-provider session table (`SRC` included).
-pub fn session_column_widths(terminal_width: usize) -> (usize, usize) {
-    // Columns before title: marker(2) + src(6) + space(1) + state(8) + space(1) + size(7) + space(1) + updated(16) + gap(2) = 44
-    let fixed_width = 44usize;
-    let usable = terminal_width.saturating_sub(1 + fixed_width);
-    let title_width = (terminal_width / 4).clamp(18, 30);
-    if terminal_width >= 72 && usable >= title_width + 2 + 12 {
-        (title_width, usable - title_width - 2)
-    } else {
-        (usable, 0)
     }
 }
 
@@ -790,12 +929,6 @@ mod tests {
         ];
         assert_eq!(session_size_summary(&sessions), "已知大小 2.0K，1 个会话大小未知");
         assert_eq!(session_size_summary(&sessions[..1]), "2.0K");
-
-        let (title_w, cwd_w) = session_column_widths(100);
-        assert!(title_w >= 18);
-        assert!(cwd_w >= 12);
-        let (_, narrow_cwd_w) = session_column_widths(60);
-        assert_eq!(narrow_cwd_w, 0);
 
         if let Some(home) = home_dir() {
             assert_eq!(shorten_home(&home.to_string_lossy()), "~");
@@ -1038,5 +1171,95 @@ mod tests {
         ];
         assert_eq!(compact_session_size_summary(&sessions), "2.0K (+1?)");
         assert_eq!(compact_session_size_summary(&sessions[..1]), "2.0K");
+    }
+
+    #[test]
+    fn test_strip_ansi_escapes_osc_and_sanitize_single_line() {
+        assert_eq!(
+            strip_ansi_escapes("\x1b]0;Evil Title\x07safe"),
+            "safe"
+        );
+        assert_eq!(
+            strip_ansi_escapes("\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\"),
+            "click"
+        );
+        assert_eq!(
+            strip_ansi_escapes("line1\x1b]0;unterminated\nline2"),
+            "line1\nline2"
+        );
+        assert_eq!(
+            strip_ansi_escapes("\x1b[31mred\x1b[0m\x1b]0;t\x07中文"),
+            "red中文"
+        );
+
+        assert_eq!(
+            normalize_text(" \x1b[31mhi\x1b[0m\x1b]0;osc\x07\tthere\r\n\u{0085}ok "),
+            "hi there ok"
+        );
+        assert_eq!(
+            sanitize_single_line("  /Users/me/My Folder/proj\x1b[31m\t\n "),
+            "/Users/me/My Folder/proj"
+        );
+        assert_eq!(
+            sanitize_single_line("/tmp/a\tb\nc\x1b]0;evil\x07d"),
+            "/tmp/a b cd"
+        );
+    }
+
+    #[test]
+    fn test_open_regular_nofollow_ensure_real_dir_and_is_absolute_or_tilde() {
+        assert!(is_absolute_or_tilde("/tmp/proj"));
+        assert!(is_absolute_or_tilde("~"));
+        assert!(is_absolute_or_tilde("~/proj"));
+        assert!(is_absolute_or_tilde("~\\proj"));
+        assert!(!is_absolute_or_tilde(""));
+        assert!(!is_absolute_or_tilde("."));
+        assert!(!is_absolute_or_tilde(".."));
+        assert!(!is_absolute_or_tilde("rel/proj"));
+        assert!(!is_absolute_or_tilde("~other/proj"));
+
+        let dir = TempDir::new().unwrap();
+        let real_sub = dir.path().join("real_sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let reg_file = real_sub.join("data.jsonl");
+        fs::write(&reg_file, b"{\"ok\":true}\n").unwrap();
+
+        assert!(open_regular_nofollow(&reg_file).is_ok());
+        assert!(open_regular_nofollow(&real_sub).is_err());
+
+        let canon_sub = ensure_real_dir(&real_sub).unwrap();
+        assert_eq!(canon_sub, fs::canonicalize(&real_sub).unwrap());
+        assert!(ensure_real_dir(&reg_file).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_file = dir.path().join("link.jsonl");
+            std::os::unix::fs::symlink(&reg_file, &link_file).unwrap();
+            assert!(open_regular_nofollow(&link_file).is_err());
+            let mut seen = Vec::new();
+            assert!(for_each_bounded_line(&link_file, 1024, |line| {
+                seen.push(line.to_vec());
+                true
+            })
+            .is_err());
+            assert!(seen.is_empty());
+
+            let link_dir = dir.path().join("link_sub");
+            std::os::unix::fs::symlink(&real_sub, &link_dir).unwrap();
+            assert!(ensure_real_dir(&link_dir).is_err());
+            let link_dir_slash = PathBuf::from(format!("{}/", link_dir.display()));
+            assert!(ensure_real_dir(&link_dir_slash).is_err());
+
+            let fifo_path = dir.path().join("pipe.jsonl");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("mkfifo should run on unix");
+            assert!(status.success());
+            assert!(open_regular_nofollow(&fifo_path).is_err());
+            assert!(for_each_bounded_line(&fifo_path, 1024, |_| true).is_err());
+            assert!(read_bounded_preview_lines(&fifo_path).is_err());
+            assert!(sqlite_free_bytes(&fifo_path).is_none());
+        }
     }
 }

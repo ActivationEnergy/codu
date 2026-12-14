@@ -1,4 +1,4 @@
-use crate::fs_util::{fit_text, human_size, shorten_home};
+use crate::fs_util::{fit_text, human_size, sanitize_single_line, shorten_home};
 use crate::models::{
     DeleteMode, ProviderKind, Session, SessionRuntimeState, evaluate_delete_policy,
 };
@@ -33,20 +33,28 @@ pub fn write_tsv<W: Write>(
 ) -> io::Result<()> {
     writeln!(out, "{TSV_HEADER}")?;
     for session in sessions {
-        let updated = session.updated.with_timezone(&Local).format("%Y-%m-%d %H:%M");
+        let updated = session
+            .updated
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
         let assessment = evaluate_delete_policy(session, allow_local_delete);
+        let clean_title = truncate_chars(
+            &sanitize_single_line(&session.title),
+            TSV_TITLE_MAX_CHARS,
+        );
         writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            session.source.as_str(),
-            session.state,
-            session.runtime_state.as_str(),
-            updated,
-            session.session_id,
-            human_size(session.size_bytes),
-            truncate_chars(&session.title, TSV_TITLE_MAX_CHARS),
-            shorten_home(&session.cwd),
-            assessment.mode.as_str(),
+            sanitize_single_line(session.source.as_str()),
+            sanitize_single_line(&session.state),
+            sanitize_single_line(session.runtime_state.as_str()),
+            sanitize_single_line(&updated),
+            sanitize_single_line(&session.session_id),
+            sanitize_single_line(&human_size(session.size_bytes)),
+            sanitize_single_line(&clean_title),
+            sanitize_single_line(&shorten_home(&session.cwd)),
+            sanitize_single_line(assessment.mode.as_str()),
         )?;
     }
     Ok(())
@@ -445,5 +453,29 @@ mod tests {
         progress.update("正在扫描 Codex...");
         progress.update("正在扫描 AGY...");
         drop(progress);
+    }
+
+    #[test]
+    fn test_write_tsv_sanitizes_control_chars_tabs_newlines_and_ansi_osc() {
+        let mut malicious = sample_sessions().remove(0);
+        malicious.session_id = "id\tforged\ncol".to_string();
+        malicious.state = "active\r\nspoof".to_string();
+        malicious.title = "\x1b[31mred\x1b[0m\tcol\nline2\x1b]0;title\x07end".to_string();
+        malicious.cwd = "/tmp/dir\twith\ncontrol\x1b[2J".to_string();
+
+        let mut buf = Vec::new();
+        write_tsv(&mut buf, &[malicious], false).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(!text.contains('\x1b'), "ESC leaked into TSV output: {text:?}");
+        assert!(!text.contains('\x07'), "BEL leaked into TSV output: {text:?}");
+
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "newlines must not forge extra TSV rows: {text:?}");
+        let cols: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(cols.len(), 9, "tabs must not forge extra TSV columns: {cols:?}");
+        assert_eq!(cols[1], "active  spoof");
+        assert_eq!(cols[4], "id forged col");
+        assert_eq!(cols[6], "red col line2end");
+        assert_eq!(cols[7], "/tmp/dir with control");
     }
 }

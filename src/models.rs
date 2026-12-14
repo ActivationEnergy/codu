@@ -1,4 +1,6 @@
-use crate::fs_util::{canonical_directory, is_safe_session_id, shorten_home};
+use crate::fs_util::{
+    canonical_directory, is_absolute_or_tilde, is_safe_session_id, shorten_home,
+};
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use serde::Serialize;
@@ -413,15 +415,16 @@ pub fn annotate_current_dir(sessions: &mut [Session], launch_cwd: Option<&Path>)
     let target_canon = canonical_directory(target);
     let mut cache: HashMap<String, bool> = HashMap::new();
     for session in sessions {
-        if session.cwd.trim().is_empty() {
+        let trimmed_cwd = session.cwd.trim();
+        if trimmed_cwd.is_empty() || !is_absolute_or_tilde(trimmed_cwd) {
             session.is_current_dir = false;
             continue;
         }
-        let is_cur = if let Some(&matched) = cache.get(&session.cwd) {
+        let is_cur = if let Some(&matched) = cache.get(trimmed_cwd) {
             matched
         } else {
-            let matched = canonical_directory(Path::new(&session.cwd)) == target_canon;
-            cache.insert(session.cwd.clone(), matched);
+            let matched = canonical_directory(Path::new(trimmed_cwd)) == target_canon;
+            cache.insert(trimmed_cwd.to_string(), matched);
             matched
         };
         session.is_current_dir = is_cur;
@@ -446,7 +449,7 @@ fn matches_del_query(mode: DeleteMode, raw_val: &str) -> bool {
         return true;
     }
     match trimmed {
-        "可删" => return del_group_matches(0, mode),
+        "可删" | "可删除" => return del_group_matches(0, mode),
         "官方" => return del_group_matches(1, mode),
         "本地" => return del_group_matches(2, mode),
         "禁删" => return del_group_matches(3, mode),
@@ -1187,5 +1190,46 @@ mod tests {
         );
         assert_eq!(url_search.len(), 1);
         assert_eq!(url_search[0].session_id, "cx-1");
+
+        // `del:可删除` aligns with QuickFilter::Deletable.label()
+        let del_full_label = filter_and_sort_sessions(
+            &sessions,
+            None,
+            QuickFilter::All,
+            "del:可删除",
+            SortKey::Updated,
+            true,
+            true,
+        );
+        let del_full_ids: Vec<&str> = del_full_label.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(del_full_ids, vec!["cx-1", "cl-1"]);
+    }
+
+    #[test]
+    fn test_annotate_current_dir_rejects_relative_cwd_dot() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut sessions = vec![
+            make_session(ProviderKind::Codex, "rel-dot", None, 100, "dot", "."),
+            make_session(
+                ProviderKind::Codex,
+                "rel-sub",
+                None,
+                100,
+                "sub",
+                "subdir/proj",
+            ),
+            make_session(
+                ProviderKind::Codex,
+                "abs-match",
+                None,
+                100,
+                "abs",
+                &dir.path().to_string_lossy(),
+            ),
+        ];
+        annotate_current_dir(&mut sessions, Some(dir.path()));
+        assert!(!sessions[0].is_current_dir, "relative `.` must never match launch_cwd");
+        assert!(!sessions[1].is_current_dir, "relative path must never match launch_cwd");
+        assert!(sessions[2].is_current_dir);
     }
 }

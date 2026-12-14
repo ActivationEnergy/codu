@@ -6,19 +6,21 @@ pub use agy::AgyProvider;
 pub use claude::ClaudeProvider;
 pub use codex::CodexProvider;
 
-use crate::fs_util::BoundedPreviewLines;
+use crate::fs_util::{BoundedPreviewLines, canonical_directory, find_in_path, home_dir};
 use crate::models::{
     ActionResult, DataEntry, DiscoveryResult, PreviewMessage, ProviderCapabilities, ProviderKind,
     Session,
 };
-use std::fs;
+use std::ffi::OsStr;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) const REPROBE_TTL: Duration = Duration::from_secs(2);
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 /// Unified interface implemented by each local session provider (`codex`, `agy`, `claude`).
 pub trait Provider: Send + Sync {
@@ -57,6 +59,11 @@ pub trait Provider: Send + Sync {
 
     /// Build the argument vector (`[program, arg1, ...]`) to resume a session.
     fn resume_command(&self, session: &Session) -> Result<Vec<String>, String>;
+
+    /// Extra environment variables required when resuming a session via this provider's CLI.
+    fn resume_env(&self) -> Vec<(String, PathBuf)> {
+        Vec::new()
+    }
 
     /// Extract bounded recent conversation turns for the session detail overlay.
     fn session_preview(&self, _session: &Session, _max_messages: usize) -> Vec<PreviewMessage> {
@@ -108,30 +115,46 @@ pub(crate) fn run_noninteractive_command(
     args: &[&str],
     timeout: Duration,
 ) -> Result<CommandOutput, String> {
-    let mut child = Command::new(bin)
-        .args(args)
+    run_noninteractive_command_with_env(bin, args, &[], timeout)
+}
+
+/// Spawn a non-interactive CLI subprocess with optional environment variable overrides.
+pub(crate) fn run_noninteractive_command_with_env(
+    bin: &Path,
+    args: &[&str],
+    env_overrides: &[(&str, &OsStr)],
+    timeout: Duration,
+) -> Result<CommandOutput, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("NO_COLOR", "1")
         .env_remove("FORCE_COLOR")
-        .env_remove("CLICOLOR_FORCE")
-        .spawn()
-        .map_err(|err| err.to_string())?;
+        .env_remove("CLICOLOR_FORCE");
+    for (key, val) in env_overrides {
+        cmd.env(key, val);
+    }
+    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
+    let stdout_rx = child.stdout.take().map(|mut pipe| {
+        let (tx, rx) = mpsc::sync_channel::<String>(1);
         thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+        rx
     });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
+    let stderr_rx = child.stderr.take().map(|mut pipe| {
+        let (tx, rx) = mpsc::sync_channel::<String>(1);
         thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+        rx
     });
 
     let deadline = Instant::now() + timeout;
@@ -156,6 +179,20 @@ pub(crate) fn run_noninteractive_command(
         }
     };
 
+    let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+    let stdout = stdout_rx
+        .and_then(|rx| {
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            rx.recv_timeout(rem).ok()
+        })
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .and_then(|rx| {
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            rx.recv_timeout(rem).ok()
+        })
+        .unwrap_or_default();
+
     if let Some(err) = wait_err {
         return Err(err);
     }
@@ -163,13 +200,6 @@ pub(crate) fn run_noninteractive_command(
     let Some(exit_status) = status else {
         return Err(format!("命令在 {} 秒后超时", format_secs(timeout)));
     };
-
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
 
     Ok(CommandOutput {
         success: exit_status.success(),
@@ -223,7 +253,7 @@ where
 
     let mut filtered_recent: Vec<(u64, PreviewMessage)> = recent_pool
         .iter()
-        .filter(|(offset, _)| Some(*offset) != first_offset)
+        .filter(|(offset, _)| first_offset.is_none_or(|fo| *offset > fo))
         .cloned()
         .collect();
     let start = filtered_recent.len().saturating_sub(recent_limit);
@@ -256,66 +286,6 @@ pub fn deduplicate_sources(sources: &[ProviderKind]) -> Vec<ProviderKind> {
     out
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-}
-
-fn expand_tilde(path: &Path) -> PathBuf {
-    let mut comps = path.components();
-    if let Some(Component::Normal(first)) = comps.next()
-        && first == "~"
-        && let Some(home) = home_dir()
-    {
-        let mut expanded = home;
-        for comp in comps {
-            expanded.push(comp);
-        }
-        return expanded;
-    }
-    path.to_path_buf()
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{binary}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Resolve default relative components under `$HOME`.
 pub(crate) fn default_home_root(default_parts: &[&str]) -> PathBuf {
     let mut root = home_dir().unwrap_or_default();
@@ -327,8 +297,12 @@ pub(crate) fn default_home_root(default_parts: &[&str]) -> PathBuf {
 
 /// Resolve a provider root directory from `env_var` or default relative components under `$HOME`.
 pub(crate) fn resolve_home_root(env_var: &str, default_parts: &[&str]) -> PathBuf {
-    if let Some(val) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
-        return expand_tilde(Path::new(&val));
+    resolve_home_root_from(std::env::var_os(env_var).as_deref(), default_parts)
+}
+
+pub(crate) fn resolve_home_root_from(val: Option<&OsStr>, default_parts: &[&str]) -> PathBuf {
+    if let Some(val) = val.filter(|v| !v.is_empty()) {
+        return canonical_directory(Path::new(val));
     }
     default_home_root(default_parts)
 }
@@ -344,6 +318,7 @@ pub(crate) fn resolve_binary(env_var: &str, binary_name: &str) -> Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -418,5 +393,79 @@ fi
             run_noninteractive_command(&script, &["sleep"], Duration::from_millis(100))
                 .unwrap_err();
         assert!(!timeout_err.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_noninteractive_command_does_not_hang_on_grandchild_pipe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("grandchild.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nsleep 5 &\nprintf \"parent-done\\n\"\nexit 0\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let start = Instant::now();
+        let out = run_noninteractive_command(&script, &[], Duration::from_secs(5)).unwrap();
+        let elapsed = start.elapsed();
+        assert!(out.success);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "grandchild holding stdout open must not hang run_noninteractive_command (elapsed={elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn test_collect_preview_messages_enforces_chronological_offset_after_first_user() {
+        let lines = BoundedPreviewLines {
+            head: vec![
+                (0, b"before-user-assistant".to_vec()),
+                (100, b"first-user".to_vec()),
+                (200, b"after-user-assistant".to_vec()),
+            ],
+            tail: Vec::new(),
+        };
+        let msgs = collect_preview_messages(lines, 6, |raw| match raw {
+            b"before-user-assistant" => Some(PreviewMessage {
+                role: "助手".to_string(),
+                text: "before".to_string(),
+            }),
+            b"first-user" => Some(PreviewMessage {
+                role: "用户".to_string(),
+                text: "first".to_string(),
+            }),
+            b"after-user-assistant" => Some(PreviewMessage {
+                role: "助手".to_string(),
+                text: "after".to_string(),
+            }),
+            _ => None,
+        });
+        assert_eq!(
+            msgs,
+            vec![
+                PreviewMessage {
+                    role: "用户".to_string(),
+                    text: "first".to_string(),
+                },
+                PreviewMessage {
+                    role: "助手".to_string(),
+                    text: "after".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_resolve_home_root_normalizes_relative_path() {
+        let resolved = resolve_home_root_from(Some(OsStr::new("./agy")), &[".gemini"]);
+        assert!(resolved.is_absolute());
+        assert!(!resolved.components().any(|c| matches!(c, std::path::Component::CurDir)));
+        assert!(resolved.ends_with("agy"));
     }
 }
