@@ -1,5 +1,7 @@
 use crate::fs_util::{fit_text, human_size, shorten_home};
-use crate::models::{ProviderKind, Session};
+use crate::models::{
+    DeleteMode, ProviderKind, Session, SessionRuntimeState, evaluate_delete_policy,
+};
 use chrono::Local;
 use serde::Serialize;
 use std::io::{self, Write};
@@ -7,7 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const TSV_HEADER: &str = "SOURCE\tSTATE\tSTATUS\tUPDATED\tSESSION_ID\tSIZE\tNAME / INTRO\tCWD";
+const TSV_HEADER: &str =
+    "SOURCE\tSTATE\tSTATUS\tUPDATED\tSESSION_ID\tSIZE\tNAME / INTRO\tCWD\tDELETABLE";
 const TSV_TITLE_MAX_CHARS: usize = 72;
 
 fn truncate_chars(value: &str, limit: usize) -> String {
@@ -23,21 +26,27 @@ fn truncate_chars(value: &str, limit: usize) -> String {
 }
 
 /// Write sessions as a tab-separated table with a fixed header row.
-pub fn write_tsv<W: Write>(out: &mut W, sessions: &[Session]) -> io::Result<()> {
+pub fn write_tsv<W: Write>(
+    out: &mut W,
+    sessions: &[Session],
+    allow_local_delete: bool,
+) -> io::Result<()> {
     writeln!(out, "{TSV_HEADER}")?;
     for session in sessions {
         let updated = session.updated.with_timezone(&Local).format("%Y-%m-%d %H:%M");
+        let assessment = evaluate_delete_policy(session, allow_local_delete);
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             session.source.as_str(),
             session.state,
-            session.status,
+            session.runtime_state.as_str(),
             updated,
             session.session_id,
             human_size(session.size_bytes),
             truncate_chars(&session.title, TSV_TITLE_MAX_CHARS),
             shorten_home(&session.cwd),
+            assessment.mode.as_str(),
         )?;
     }
     Ok(())
@@ -49,6 +58,12 @@ struct JsonSession<'a> {
     updated: String,
     state: &'a str,
     status: &'a str,
+    runtime_state: SessionRuntimeState,
+    can_resume: bool,
+    deletable: bool,
+    delete_mode: DeleteMode,
+    delete_reason: String,
+    is_current_dir: bool,
     session_id: &'a str,
     size_bytes: Option<u64>,
     size_error: Option<&'a str>,
@@ -58,23 +73,36 @@ struct JsonSession<'a> {
 }
 
 /// Write complete session records as formatted JSON with local RFC3339 timestamps.
-pub fn write_json<W: Write>(out: &mut W, sessions: &[Session]) -> io::Result<()> {
+pub fn write_json<W: Write>(
+    out: &mut W,
+    sessions: &[Session],
+    allow_local_delete: bool,
+) -> io::Result<()> {
     let records: Vec<JsonSession<'_>> = sessions
         .iter()
-        .map(|session| JsonSession {
-            source: session.source,
-            updated: session.updated.with_timezone(&Local).to_rfc3339(),
-            state: &session.state,
-            status: &session.status,
-            session_id: &session.session_id,
-            size_bytes: session.size_bytes,
-            size_error: session.size_error.as_deref(),
-            title: &session.title,
-            cwd: &session.cwd,
-            path: session
-                .path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+        .map(|session| {
+            let assessment = evaluate_delete_policy(session, allow_local_delete);
+            JsonSession {
+                source: session.source,
+                updated: session.updated.with_timezone(&Local).to_rfc3339(),
+                state: &session.state,
+                status: &session.status,
+                runtime_state: session.runtime_state,
+                can_resume: session.can_resume,
+                deletable: assessment.mode.is_deletable(),
+                delete_mode: assessment.mode,
+                delete_reason: assessment.reason,
+                is_current_dir: session.is_current_dir,
+                session_id: &session.session_id,
+                size_bytes: session.size_bytes,
+                size_error: session.size_error.as_deref(),
+                title: &session.title,
+                cwd: &session.cwd,
+                path: session
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            }
         })
         .collect();
 
@@ -216,6 +244,7 @@ mod tests {
     fn sample_sessions() -> Vec<Session> {
         let t1 = Utc.timestamp_opt(1_764_953_070, 0).single().unwrap();
         let t2 = Utc.timestamp_opt(1_764_953_130, 0).single().unwrap();
+        let t3 = Utc.timestamp_opt(1_764_953_190, 0).single().unwrap();
         let long_title = "a".repeat(80);
         vec![
             Session {
@@ -227,7 +256,7 @@ mod tests {
                 can_resume: true,
                 has_official_delete: true,
                 has_local_delete: false,
-                is_current_dir: false,
+                is_current_dir: true,
                 session_id: "sid-1".to_string(),
                 size_bytes: None,
                 size_error: Some("目录扫描不完整".to_string()),
@@ -239,7 +268,7 @@ mod tests {
                 source: ProviderKind::Agy,
                 updated: t2,
                 state: "local".to_string(),
-                status: "unknown".to_string(),
+                status: "paused".to_string(),
                 runtime_state: SessionRuntimeState::Unknown,
                 can_resume: true,
                 has_official_delete: false,
@@ -252,24 +281,42 @@ mod tests {
                 cwd: "/tmp/other".to_string(),
                 path: Some(PathBuf::from("/tmp/brain/sid-2")),
             },
+            Session {
+                source: ProviderKind::Claude,
+                updated: t3,
+                state: "local".to_string(),
+                status: "active:subagent".to_string(),
+                runtime_state: SessionRuntimeState::Running,
+                can_resume: true,
+                has_official_delete: false,
+                has_local_delete: true,
+                is_current_dir: false,
+                session_id: "sid-3".to_string(),
+                size_bytes: Some(2048),
+                size_error: None,
+                title: "运行中任务".to_string(),
+                cwd: "/tmp/run".to_string(),
+                path: Some(PathBuf::from("/tmp/claude/sid-3.jsonl")),
+            },
         ]
     }
 
     #[test]
-    fn test_write_tsv_includes_source_and_unknown_size() {
+    fn test_write_tsv_includes_source_runtime_state_and_deletable_column() {
         let sessions = sample_sessions();
         let mut buf = Vec::new();
-        write_tsv(&mut buf, &sessions).unwrap();
+        write_tsv(&mut buf, &sessions, false).unwrap();
         let text = String::from_utf8(buf).unwrap();
         let lines: Vec<&str> = text.lines().collect();
 
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         assert_eq!(
             lines[0],
-            "SOURCE\tSTATE\tSTATUS\tUPDATED\tSESSION_ID\tSIZE\tNAME / INTRO\tCWD"
+            "SOURCE\tSTATE\tSTATUS\tUPDATED\tSESSION_ID\tSIZE\tNAME / INTRO\tCWD\tDELETABLE"
         );
 
         let cols1: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(cols1.len(), 9);
         assert_eq!(cols1[0], "codex");
         assert_eq!(cols1[1], "active");
         assert_eq!(cols1[2], "idle");
@@ -284,30 +331,55 @@ mod tests {
         assert_eq!(cols1[6].chars().count(), 72);
         assert!(cols1[6].ends_with('…'));
         assert_eq!(cols1[7], "/tmp/project");
+        assert_eq!(cols1[8], "official");
 
         let cols2: Vec<&str> = lines[2].split('\t').collect();
+        assert_eq!(cols2.len(), 9);
         assert_eq!(cols2[0], "agy");
+        assert_eq!(cols2[2], "unknown");
         assert_eq!(cols2[5], "0B");
         assert_eq!(cols2[6], "中文标题测试");
+        assert_eq!(cols2[8], "needs_local_flag");
+
+        let cols3: Vec<&str> = lines[3].split('\t').collect();
+        assert_eq!(cols3.len(), 9);
+        assert_eq!(cols3[0], "claude");
+        assert_eq!(cols3[2], "running");
+        assert_eq!(cols3[8], "blocked_running");
+
+        let mut buf_allow = Vec::new();
+        write_tsv(&mut buf_allow, &sessions, true).unwrap();
+        let text_allow = String::from_utf8(buf_allow).unwrap();
+        let lines_allow: Vec<&str> = text_allow.lines().collect();
+        let cols2_allow: Vec<&str> = lines_allow[2].split('\t').collect();
+        let cols3_allow: Vec<&str> = lines_allow[3].split('\t').collect();
+        assert_eq!(cols2_allow[8], "local");
+        assert_eq!(cols3_allow[8], "blocked_running");
     }
 
     #[test]
-    fn test_write_json_includes_source_and_preserves_legacy_keys() {
+    fn test_write_json_includes_new_fields_and_preserves_legacy_keys() {
         let sessions = sample_sessions();
         let mut buf = Vec::new();
-        write_json(&mut buf, &sessions).unwrap();
+        write_json(&mut buf, &sessions, false).unwrap();
         let raw = String::from_utf8(buf).unwrap();
         assert!(raw.ends_with('\n'));
         assert!(raw.contains("中文标题测试"));
 
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let arr = parsed.as_array().expect("JSON root must be an array");
-        assert_eq!(arr.len(), 2);
+        assert_eq!(arr.len(), 3);
 
         let first = arr[0].as_object().unwrap();
         assert_eq!(first["source"], "codex");
         assert_eq!(first["state"], "active");
         assert_eq!(first["status"], "idle");
+        assert_eq!(first["runtime_state"], "idle");
+        assert_eq!(first["can_resume"], true);
+        assert_eq!(first["deletable"], true);
+        assert_eq!(first["delete_mode"], "official");
+        assert!(!first["delete_reason"].as_str().unwrap().is_empty());
+        assert_eq!(first["is_current_dir"], true);
         assert_eq!(first["session_id"], "sid-1");
         assert!(first["size_bytes"].is_null());
         assert_eq!(first["size_error"], "目录扫描不完整");
@@ -320,9 +392,32 @@ mod tests {
 
         let second = arr[1].as_object().unwrap();
         assert_eq!(second["source"], "agy");
+        assert_eq!(second["status"], "paused");
+        assert_eq!(second["runtime_state"], "unknown");
+        assert_eq!(second["can_resume"], true);
+        assert_eq!(second["deletable"], false);
+        assert_eq!(second["delete_mode"], "needs_local_flag");
+        assert!(!second["delete_reason"].as_str().unwrap().is_empty());
+        assert_eq!(second["is_current_dir"], false);
         assert_eq!(second["size_bytes"], 0);
         assert!(second["size_error"].is_null());
         assert_eq!(second["path"], "/tmp/brain/sid-2");
+
+        let third = arr[2].as_object().unwrap();
+        assert_eq!(third["source"], "claude");
+        assert_eq!(third["status"], "active:subagent");
+        assert_eq!(third["runtime_state"], "running");
+        assert_eq!(third["deletable"], false);
+        assert_eq!(third["delete_mode"], "blocked_running");
+
+        let mut buf_allow = Vec::new();
+        write_json(&mut buf_allow, &sessions, true).unwrap();
+        let parsed_allow: serde_json::Value = serde_json::from_slice(&buf_allow).unwrap();
+        let arr_allow = parsed_allow.as_array().unwrap();
+        assert_eq!(arr_allow[1]["deletable"], true);
+        assert_eq!(arr_allow[1]["delete_mode"], "local");
+        assert_eq!(arr_allow[2]["deletable"], false);
+        assert_eq!(arr_allow[2]["delete_mode"], "blocked_running");
     }
 
     #[test]
@@ -340,7 +435,7 @@ mod tests {
         }
 
         let sessions = sample_sessions();
-        let err = write_json(&mut BrokenPipeWriter, &sessions).unwrap_err();
+        let err = write_json(&mut BrokenPipeWriter, &sessions, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 

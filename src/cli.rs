@@ -26,6 +26,10 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "SOURCE")]
     pub source: Vec<ProviderKind>,
 
+    /// 预填或过滤会话的搜索词（支持空格多词及 src:/status:/state:/del:/cwd: 限定词）
+    #[arg(short = 'q', long, value_name = "QUERY")]
+    pub query: Option<String>,
+
     /// 允许对无官方删除命令的工具执行受限本地删除
     #[arg(long)]
     pub allow_local_delete: bool,
@@ -54,6 +58,7 @@ mod tests {
         .expect("CLI arguments should parse");
 
         assert_eq!(parsed.source, vec![ProviderKind::Agy, ProviderKind::Codex]);
+        assert_eq!(parsed.query, None);
         assert!(parsed.allow_local_delete);
         assert!(parsed.verbose);
         assert!(!parsed.json);
@@ -63,6 +68,7 @@ mod tests {
         let defaults = Cli::try_parse_from(["codu"]).expect("empty args should parse");
         assert_eq!(defaults.directory, None);
         assert!(defaults.source.is_empty());
+        assert_eq!(defaults.query, None);
         assert!(!defaults.allow_local_delete);
         assert!(!defaults.verbose);
         assert!(!defaults.json);
@@ -70,5 +76,21 @@ mod tests {
 
         let conflict = Cli::try_parse_from(["codu", "--json", "--plain"]);
         assert!(conflict.is_err(), "--json and --plain must be mutually exclusive");
+    }
+
+    #[test]
+    fn test_cli_parses_short_and_long_query() {
+        let short = Cli::try_parse_from(["codu", "-q", "rust del:ok"])
+            .expect("-q should parse");
+        assert_eq!(short.query.as_deref(), Some("rust del:ok"));
+
+        let long = Cli::try_parse_from(["codu", "--query", "src:agy"])
+            .expect("--query should parse");
+        assert_eq!(long.query.as_deref(), Some("src:agy"));
+
+        let combined = Cli::try_parse_from(["codu", "--plain", "-q", "cwd:. status:idle"])
+            .expect("combined flags should parse");
+        assert!(combined.plain);
+        assert_eq!(combined.query.as_deref(), Some("cwd:. status:idle"));
     }
 }

@@ -1,6 +1,9 @@
 use clap::Parser;
 use codu::cli::Cli;
-use codu::models::{ProviderKind, Session};
+use codu::fs_util::canonical_directory;
+use codu::models::{
+    ProviderKind, QuickFilter, Session, SortKey, annotate_current_dir, filter_and_sort_sessions,
+};
 use codu::output::{StartupProgress, write_json, write_tsv};
 use codu::providers::{
     AgyProvider, ClaudeProvider, CodexProvider, Provider, deduplicate_sources,
@@ -25,6 +28,9 @@ fn build_providers(sources: &[ProviderKind]) -> Vec<Box<dyn Provider>> {
 
 fn run() -> io::Result<()> {
     let cli = Cli::parse();
+    let launch_cwd = std::env::current_dir()
+        .ok()
+        .map(|p| canonical_directory(&p));
     let providers = build_providers(&cli.source);
 
     let interactive =
@@ -66,22 +72,33 @@ fn run() -> io::Result<()> {
         sessions.extend(res.sessions);
     }
 
+    annotate_current_dir(&mut sessions, launch_cwd.as_deref());
     sessions.sort_by_key(|s| Reverse(s.updated));
 
-    if cli.json {
+    if cli.json || cli.plain || !interactive {
+        let filtered = filter_and_sort_sessions(
+            &sessions,
+            None,
+            QuickFilter::All,
+            cli.query.as_deref().unwrap_or(""),
+            SortKey::Smart,
+            true,
+            cli.allow_local_delete,
+        );
         let mut out = io::stdout().lock();
-        write_json(&mut out, &sessions)?;
-    } else if cli.plain || !interactive {
-        let mut out = io::stdout().lock();
-        write_tsv(&mut out, &sessions)?;
+        if cli.json {
+            write_json(&mut out, &filtered, cli.allow_local_delete)?;
+        } else {
+            write_tsv(&mut out, &filtered, cli.allow_local_delete)?;
+        }
     } else {
         run_tui(
             providers,
             sessions,
             cli.allow_local_delete,
             cli.directory.clone(),
-            None,
-            String::new(),
+            launch_cwd,
+            cli.query.unwrap_or_default(),
         )?;
     }
 
