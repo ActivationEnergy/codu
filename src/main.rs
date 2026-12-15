@@ -5,9 +5,7 @@ use codu::models::{
     ProviderKind, QuickFilter, Session, SortKey, annotate_current_dir, filter_and_sort_sessions,
 };
 use codu::output::{StartupProgress, write_json, write_tsv};
-use codu::providers::{
-    AgyProvider, ClaudeProvider, CodexProvider, Provider, deduplicate_sources,
-};
+use codu::providers::{AgyProvider, ClaudeProvider, CodexProvider, Provider, deduplicate_sources};
 use codu::tui::run_tui;
 use std::cmp::Reverse;
 use std::io::{self, IsTerminal};

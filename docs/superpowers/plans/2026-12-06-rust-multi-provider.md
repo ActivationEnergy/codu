@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (edition 2024, `rustc 1.100+`), `clap 4`, `ratatui 0.29`, `crossterm 0.28`, `serde 1`, `serde_json 1`, `tungstenite 0.26` (no TLS), `chrono 0.4`, `unicode-width 0.2`, `tempfile 3` (dev).
 
-**Spec:** [docs/superpowers/specs/2026-12-06-multi-provider-design.md](file:///Users/xiaojf/projects/ActivationEnergy/codu/.worktrees/multi-provider/docs/superpowers/specs/2026-12-06-multi-provider-design.md)
+**Spec:** [docs/superpowers/specs/2026-12-06-multi-provider-design.md](../specs/2026-12-06-multi-provider-design.md)
 
 ## Global Constraints
 

@@ -405,7 +405,10 @@ fn accumulate_session_sizes(sessions: &[Session]) -> (u64, usize) {
 pub fn session_size_summary(sessions: &[Session]) -> String {
     let (total, unknown) = accumulate_session_sizes(sessions);
     if unknown > 0 {
-        format!("已知大小 {}，{unknown} 个会话大小未知", human_size(Some(total)))
+        format!(
+            "已知大小 {}，{unknown} 个会话大小未知",
+            human_size(Some(total))
+        )
     } else {
         human_size(Some(total))
     }
@@ -570,7 +573,10 @@ pub fn is_safe_session_id(id: &str) -> bool {
         return false;
     }
     let mut comps = Path::new(id).components();
-    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
 }
 
 /// Strip ANSI CSI (`ESC [ ... final`) and OSC (`ESC ] ... (BEL | ESC \)`) escape sequences
@@ -629,11 +635,7 @@ pub fn strip_ansi_csi(input: &str) -> String {
 ///
 /// Lines exceeding `max_line_bytes` (excluding `\n`) are skipped in constant memory
 /// without growing the internal buffer. Stops early if `f` returns `false`.
-pub fn for_each_bounded_line<F>(
-    path: &Path,
-    max_line_bytes: usize,
-    mut f: F,
-) -> io::Result<()>
+pub fn for_each_bounded_line<F>(path: &Path, max_line_bytes: usize, mut f: F) -> io::Result<()>
 where
     F: FnMut(&[u8]) -> bool,
 {
@@ -804,7 +806,12 @@ pub fn session_table_layout(terminal_width: usize) -> SessionTableLayout {
         0
     };
 
-    let fixed_width = 33 + if updated_width > 0 { updated_width + 2 } else { 0 };
+    let fixed_width = 33
+        + if updated_width > 0 {
+            updated_width + 2
+        } else {
+            0
+        };
     let usable = terminal_width.saturating_sub(1 + fixed_width);
 
     if terminal_width >= 76 {
@@ -986,7 +993,10 @@ mod tests {
                 path: None,
             },
         ];
-        assert_eq!(session_size_summary(&sessions), "已知大小 2.0K，1 个会话大小未知");
+        assert_eq!(
+            session_size_summary(&sessions),
+            "已知大小 2.0K，1 个会话大小未知"
+        );
         assert_eq!(session_size_summary(&sessions[..1]), "2.0K");
 
         if let Some(home) = home_dir() {
@@ -1018,7 +1028,10 @@ mod tests {
             "a\0b",
             "a\nb",
         ] {
-            assert!(!is_safe_session_id(invalid), "expected invalid: {invalid:?}");
+            assert!(
+                !is_safe_session_id(invalid),
+                "expected invalid: {invalid:?}"
+            );
         }
     }
 
@@ -1124,14 +1137,32 @@ mod tests {
         // Ensure boundary file_len - 512 KiB does not panic and handles partial multibyte boundary
         fs::write(&large_path, &large).unwrap();
         let large_res = read_bounded_preview_lines(&large_path).unwrap();
-        assert_eq!(large_res.head[0], (0, b"head-\xe7\x94\xa8\xe6\x88\xb7\xe6\xb6\x88\xe6\x81\xaf".to_vec()));
+        assert_eq!(
+            large_res.head[0],
+            (
+                0,
+                b"head-\xe7\x94\xa8\xe6\x88\xb7\xe6\xb6\x88\xe6\x81\xaf".to_vec()
+            )
+        );
         assert!(
-            !large_res.tail.iter().any(|(off, _)| *off == oversized_offset),
+            !large_res
+                .tail
+                .iter()
+                .any(|(off, _)| *off == oversized_offset),
             "oversized > 256 KiB line must be skipped"
         );
-        assert!(large_res.tail.contains(&(tail1_offset, b"tail-\xe7\x94\xa8\xe6\x88\xb7\xe6\xb6\x88\xe6\x81\xaf\xe4\xb8\x80".to_vec())));
-        assert!(large_res.tail.contains(&(tail2_offset, b"tail-\xe5\x8a\xa9\xe6\x89\x8b\xe5\x9b\x9e\xe5\xa4\x8d\xe4\xba\x8c".to_vec())));
-        assert!(large_res.tail.contains(&(final_offset, b"tail-\xe6\x9c\x80\xe7\xbb\x88\xe6\xb6\x88\xe6\x81\xaf".to_vec())));
+        assert!(large_res.tail.contains(&(
+            tail1_offset,
+            b"tail-\xe7\x94\xa8\xe6\x88\xb7\xe6\xb6\x88\xe6\x81\xaf\xe4\xb8\x80".to_vec()
+        )));
+        assert!(large_res.tail.contains(&(
+            tail2_offset,
+            b"tail-\xe5\x8a\xa9\xe6\x89\x8b\xe5\x9b\x9e\xe5\xa4\x8d\xe4\xba\x8c".to_vec()
+        )));
+        assert!(large_res.tail.contains(&(
+            final_offset,
+            b"tail-\xe6\x9c\x80\xe7\xbb\x88\xe6\xb6\x88\xe6\x81\xaf".to_vec()
+        )));
         for (_, bytes) in large_res.head.iter().chain(large_res.tail.iter()) {
             assert!(std::str::from_utf8(bytes).is_ok());
             assert!(bytes.len() <= 256 * 1024);
@@ -1154,7 +1185,10 @@ mod tests {
         fs::write(&fallback_path, &fb).unwrap();
 
         let fb_res = read_bounded_preview_lines(&fallback_path).unwrap();
-        assert!(!fb_res.tail.is_empty(), "second 512 KiB chunk should recover lines");
+        assert!(
+            !fb_res.tail.is_empty(),
+            "second 512 KiB chunk should recover lines"
+        );
         assert!(fb_res.tail.contains(&(last_valid_off, last_valid.to_vec())));
         assert!(!fb_res.tail.iter().any(|(off, _)| *off == giant_off));
 
@@ -1234,10 +1268,7 @@ mod tests {
 
     #[test]
     fn test_strip_ansi_escapes_osc_and_sanitize_single_line() {
-        assert_eq!(
-            strip_ansi_escapes("\x1b]0;Evil Title\x07safe"),
-            "safe"
-        );
+        assert_eq!(strip_ansi_escapes("\x1b]0;Evil Title\x07safe"), "safe");
         assert_eq!(
             strip_ansi_escapes("\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\"),
             "click"
@@ -1296,11 +1327,13 @@ mod tests {
             std::os::unix::fs::symlink(&reg_file, &link_file).unwrap();
             assert!(open_regular_nofollow(&link_file).is_err());
             let mut seen = Vec::new();
-            assert!(for_each_bounded_line(&link_file, 1024, |line| {
-                seen.push(line.to_vec());
-                true
-            })
-            .is_err());
+            assert!(
+                for_each_bounded_line(&link_file, 1024, |line| {
+                    seen.push(line.to_vec());
+                    true
+                })
+                .is_err()
+            );
             assert!(seen.is_empty());
 
             let link_dir = dir.path().join("link_sub");
@@ -1320,7 +1353,9 @@ mod tests {
             );
             assert!(ensure_real_dir(Path::new(".")).is_err());
             assert!(ensure_real_dir(&dir.path().join("..")).is_err());
-            assert!(ensure_real_dir(&dir.path().join("real_sub").join("..").join("real_sub")).is_err());
+            assert!(
+                ensure_real_dir(&dir.path().join("real_sub").join("..").join("real_sub")).is_err()
+            );
 
             // Non-UTF-8 directory path with trailing slash works cleanly (no lossy conversion),
             // while non-UTF-8 symlink/. is still rejected.

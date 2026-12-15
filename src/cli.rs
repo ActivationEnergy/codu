@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[command(
     name = "codu",
     version,
-    about = "列出本机保存的 Codex、AGY 和 Claude Code 会话，按最近更新时间倒序排列。"
+    about = "列出本机保存的 Codex、AGY 和 Claude Code 会话，当前目录优先，组内按更新时间倒序排列。"
 )]
 pub struct Cli {
     /// 仅列出工作目录与此路径完全匹配的会话；省略则列出全部会话
@@ -30,7 +30,7 @@ pub struct Cli {
     #[arg(short = 'q', long, value_name = "QUERY")]
     pub query: Option<String>,
 
-    /// 允许对无官方删除命令的工具执行受限本地删除
+    /// 允许本地删除 Claude 单个会话文件或 AGY 孤儿目录，操作仍需确认
     #[arg(long)]
     pub allow_local_delete: bool,
 
@@ -75,17 +75,19 @@ mod tests {
         assert!(!defaults.plain);
 
         let conflict = Cli::try_parse_from(["codu", "--json", "--plain"]);
-        assert!(conflict.is_err(), "--json and --plain must be mutually exclusive");
+        assert!(
+            conflict.is_err(),
+            "--json and --plain must be mutually exclusive"
+        );
     }
 
     #[test]
     fn test_cli_parses_short_and_long_query() {
-        let short = Cli::try_parse_from(["codu", "-q", "rust del:ok"])
-            .expect("-q should parse");
+        let short = Cli::try_parse_from(["codu", "-q", "rust del:ok"]).expect("-q should parse");
         assert_eq!(short.query.as_deref(), Some("rust del:ok"));
 
-        let long = Cli::try_parse_from(["codu", "--query", "src:agy"])
-            .expect("--query should parse");
+        let long =
+            Cli::try_parse_from(["codu", "--query", "src:agy"]).expect("--query should parse");
         assert_eq!(long.query.as_deref(), Some("src:agy"));
 
         let combined = Cli::try_parse_from(["codu", "--plain", "-q", "cwd:. status:idle"])

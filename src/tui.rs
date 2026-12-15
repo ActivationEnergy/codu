@@ -253,7 +253,11 @@ impl TuiApp {
                 needle.is_empty()
                     || entry.label.to_lowercase().contains(&needle)
                     || entry.source.as_str().contains(&needle)
-                    || entry.root.to_string_lossy().to_lowercase().contains(&needle)
+                    || entry
+                        .root
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&needle)
             })
             .cloned()
             .collect();
@@ -409,7 +413,11 @@ impl TuiApp {
         let base = match target {
             RefreshTarget::All => format!("已刷新全部会话（共 {} 条）", self.sessions.len()),
             RefreshTarget::Single(kind) => {
-                format!("已刷新 {} 会话（当前共 {} 条）", kind.label(), self.sessions.len())
+                format!(
+                    "已刷新 {} 会话（当前共 {} 条）",
+                    kind.label(),
+                    self.sessions.len()
+                )
             }
         };
         self.status_message = Some(if fallback_notes.is_empty() {
@@ -706,9 +714,8 @@ impl TuiApp {
                 KeyCode::Char('a' | 'A') => {
                     // High-risk deletions (local, unknown runtime state, or hidden marked targets)
                     // strictly ignore A (yes-to-all) until explicit y/Y or cancel.
-                    self.status_message = Some(
-                        "高风险删除不支持 A（全部是），请按 y 确认或 n/Esc 取消".to_string(),
-                    );
+                    self.status_message =
+                        Some("高风险删除不支持 A（全部是），请按 y 确认或 n/Esc 取消".to_string());
                 }
                 KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
                     self.overlay = None;
@@ -1132,7 +1139,9 @@ impl TuiApp {
                     parts.push(format!("运行中禁删 {skipped_running} 个"));
                 }
                 if skipped_needs_local > 0 {
-                    parts.push(format!("需 --allow-local-delete 授权 {skipped_needs_local} 个"));
+                    parts.push(format!(
+                        "需 --allow-local-delete 授权 {skipped_needs_local} 个"
+                    ));
                 }
                 if skipped_unavailable > 0 {
                     parts.push(format!("不可删 {skipped_unavailable} 个"));
@@ -1268,7 +1277,9 @@ impl TuiApp {
         self.clamp_session_selection(new_visible_count);
 
         let mut parts = Vec::new();
-        if deleted_count > 0 || (transitioned_to_orphan == 0 && updated_other == 0 && fail_count == 0) {
+        if deleted_count > 0
+            || (transitioned_to_orphan == 0 && updated_other == 0 && fail_count == 0)
+        {
             parts.push(format!("已删除 {deleted_count} 个会话"));
         }
         if transitioned_to_orphan > 0 {
@@ -1297,7 +1308,10 @@ impl TuiApp {
             (roots.get(self.data_selected).map(|r| r.provider_idx), None)
         } else {
             let entries = self.visible_data_entries();
-            (None, entries.get(self.data_selected).map(|e| e.path.clone()))
+            (
+                None,
+                entries.get(self.data_selected).map(|e| e.path.clone()),
+            )
         }
     }
 
@@ -1504,8 +1518,7 @@ impl TuiApp {
                 if !is_virtual {
                     self.trigger_data_action();
                 } else {
-                    self.status_message =
-                        Some("根目录只读；请按 Enter 进入目录后操作".to_string());
+                    self.status_message = Some("根目录只读；请按 Enter 进入目录后操作".to_string());
                 }
             }
             _ => {}
@@ -1623,7 +1636,7 @@ impl TuiApp {
             let Some(provider) = self.providers.get(idx) else {
                 return;
             };
-            let dry_run = provider.purge_project(&target, true);
+            let dry_run = provider.purge_project(&entry.path, &target, true);
             if !dry_run.ok {
                 self.status_message = Some(format!("预览清理失败：{}", dry_run.detail));
                 return;
@@ -1644,7 +1657,7 @@ impl TuiApp {
         let Some(provider) = self.providers.get(provider_idx) else {
             return;
         };
-        let res = provider.purge_project(target_path, false);
+        let res = provider.purge_project(proj_dir, target_path, false);
         if !res.ok {
             self.status_message = Some(format!("项目清理失败：{}", res.detail));
             return;
@@ -1774,8 +1787,8 @@ impl TuiApp {
             ));
         }
 
-        let bar = Paragraph::new(Line::from(spans))
-            .style(Style::default().bg(Color::Rgb(24, 28, 36)));
+        let bar =
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(24, 28, 36)));
         frame.render_widget(bar, area);
     }
 
@@ -2022,7 +2035,11 @@ impl TuiApp {
                 } else {
                     "%m-%d %H:%M"
                 };
-                let updated = session.updated.with_timezone(&Local).format(fmt).to_string();
+                let updated = session
+                    .updated
+                    .with_timezone(&Local)
+                    .format(fmt)
+                    .to_string();
                 spans.push(Span::styled(
                     fit_text(&updated, layout.updated_width),
                     base_style,
@@ -2050,7 +2067,7 @@ impl TuiApp {
             if layout.cwd_width > 0 {
                 spans.push(Span::styled("  ", base_style));
                 spans.push(Span::styled(
-                    fit_text_end(&shorten_home(&session.cwd), layout.cwd_width),
+                    fit_text_end(&display_cwd(&session.cwd), layout.cwd_width),
                     base_style,
                 ));
             }
@@ -2161,7 +2178,8 @@ impl TuiApp {
         let entries = self.visible_data_entries();
         if entries.is_empty() {
             frame.render_widget(
-                Paragraph::new(" （目录为空或无匹配项）").style(Style::default().fg(Color::DarkGray)),
+                Paragraph::new(" （目录为空或无匹配项）")
+                    .style(Style::default().fg(Color::DarkGray)),
                 body_area,
             );
             return;
@@ -2267,7 +2285,7 @@ impl TuiApp {
                 let body_h = inner_h.saturating_sub(1);
 
                 let build_meta_lines = |compact: bool| -> Vec<Line<'static>> {
-                    let cwd_display = shorten_home(&session.cwd);
+                    let cwd_display = display_cwd(&session.cwd);
                     let path_display = session
                         .path
                         .as_deref()
@@ -2418,7 +2436,14 @@ impl TuiApp {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ));
-                render_split_modal(frame, modal_area, " 会话详情 ", Color::Cyan, body_lines, footer);
+                render_split_modal(
+                    frame,
+                    modal_area,
+                    " 会话详情 ",
+                    Color::Cyan,
+                    body_lines,
+                    footer,
+                );
             }
             Overlay::ConfirmDeleteOfficial {
                 targets,
@@ -2539,7 +2564,9 @@ impl TuiApp {
 
                 let footer = Line::from(Span::styled(
                     " 确认执行？[y/N]（高风险操作不支持 A 全部是）",
-                    Style::default().fg(border_color).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(border_color)
+                        .add_modifier(Modifier::BOLD),
                 ));
                 render_split_modal(frame, modal_area, title, border_color, body_lines, footer);
             }
@@ -2552,7 +2579,7 @@ impl TuiApp {
                 frame.render_widget(Clear, modal_area);
 
                 let mut body_lines = vec![
-                    Line::from(format!("目标项目: {}", shorten_home(target_path))),
+                    Line::from(format!("目标项目: {:?}", shorten_home(target_path))),
                     Line::from("--- dry-run 预览 ---"),
                 ];
                 for line in preview.lines() {
@@ -2645,6 +2672,15 @@ impl TuiApp {
     }
 }
 
+fn display_cwd(raw: &str) -> String {
+    let short = shorten_home(raw);
+    if short.trim() != short || short.chars().any(char::is_control) {
+        format!("{short:?}")
+    } else {
+        short
+    }
+}
+
 fn runtime_state_style(state: SessionRuntimeState) -> Style {
     match state {
         SessionRuntimeState::Running => Style::default()
@@ -2686,7 +2722,10 @@ fn format_skipped_summary(
     if skipped_unavailable > 0 {
         parts.push(format!("不可删 {skipped_unavailable} 个"));
     }
-    Some(format!("已跳过 {total} 个不支持删除的会话（{}）", parts.join("，")))
+    Some(format!(
+        "已跳过 {total} 个不支持删除的会话（{}）",
+        parts.join("，")
+    ))
 }
 
 fn build_target_preview_lines(
@@ -2717,7 +2756,7 @@ fn build_target_preview_lines(
                 s.runtime_state.as_str(),
                 del_label,
                 fit_text(title_or_id, title_budget).trim_end(),
-                fit_text_end(&shorten_home(&s.cwd), cwd_budget).trim_end(),
+                fit_text_end(&display_cwd(&s.cwd), cwd_budget).trim_end(),
             ))
         })
         .collect();
@@ -2774,11 +2813,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 
 fn wrapped_visual_rows(line: &Line<'_>, width: usize) -> usize {
     let max_w = width.max(1);
-    let text: String = line
-        .spans
-        .iter()
-        .map(|s| s.content.as_ref())
-        .collect();
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     if text.is_empty() {
         return 1;
     }
@@ -2968,9 +3003,7 @@ pub fn run_tui(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{
-        ActionResult, DiscoveryResult, ProviderCapabilities, SessionRuntimeState,
-    };
+    use crate::models::{ActionResult, DiscoveryResult, ProviderCapabilities, SessionRuntimeState};
     use chrono::TimeZone;
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
@@ -3001,7 +3034,9 @@ mod tests {
             ProviderKind::Claude => (
                 false,
                 true,
-                Some(PathBuf::from(format!("/tmp/claude/projects/demo/{id}.jsonl"))),
+                Some(PathBuf::from(format!(
+                    "/tmp/claude/projects/demo/{id}.jsonl"
+                ))),
             ),
         };
         Session {
@@ -3100,10 +3135,15 @@ mod tests {
                 fallback_note: None,
             }
         }
-        fn delete_sessions(&self, sessions: &[Session], allow_local_delete: bool) -> Vec<ActionResult> {
-            self.delete_batches.lock().unwrap().push(
-                sessions.iter().map(|s| s.session_id.clone()).collect(),
-            );
+        fn delete_sessions(
+            &self,
+            sessions: &[Session],
+            allow_local_delete: bool,
+        ) -> Vec<ActionResult> {
+            self.delete_batches
+                .lock()
+                .unwrap()
+                .push(sessions.iter().map(|s| s.session_id.clone()).collect());
             sessions
                 .iter()
                 .map(|s| self.delete_session(s, allow_local_delete))
@@ -3118,7 +3158,10 @@ mod tests {
                 .cloned()
             {
                 if override_res.ok {
-                    self.deleted.lock().unwrap().push(session.session_id.clone());
+                    self.deleted
+                        .lock()
+                        .unwrap()
+                        .push(session.session_id.clone());
                 }
                 return override_res;
             }
@@ -3126,14 +3169,20 @@ mod tests {
             {
                 return ActionResult::err("refused");
             }
-            self.deleted.lock().unwrap().push(session.session_id.clone());
+            self.deleted
+                .lock()
+                .unwrap()
+                .push(session.session_id.clone());
             ActionResult::ok("deleted")
         }
         fn toggle_archive(&self, session: &Session) -> ActionResult {
             if !self.caps.can_archive || session.runtime_state == SessionRuntimeState::Running {
                 return ActionResult::err("refused");
             }
-            self.archived.lock().unwrap().push(session.session_id.clone());
+            self.archived
+                .lock()
+                .unwrap()
+                .push(session.session_id.clone());
             ActionResult {
                 ok: true,
                 detail: "toggled".to_string(),
@@ -3148,7 +3197,11 @@ mod tests {
             ])
         }
         fn session_preview(&self, _session: &Session, max_messages: usize) -> Vec<PreviewMessage> {
-            self.preview_messages.iter().take(max_messages).cloned().collect()
+            self.preview_messages
+                .iter()
+                .take(max_messages)
+                .cloned()
+                .collect()
         }
         fn list_data_entries(&self, directory: &Path) -> io::Result<Vec<DataEntry>> {
             Ok(self.data_map.get(directory).cloned().unwrap_or_default())
@@ -3164,7 +3217,7 @@ mod tests {
                 format!("entries:{}", names.join(",")),
             ]
         }
-        fn purge_project(&self, target_path: &str, dry_run: bool) -> ActionResult {
+        fn purge_project(&self, _dir: &Path, target_path: &str, dry_run: bool) -> ActionResult {
             self.purge_calls
                 .lock()
                 .unwrap()
@@ -3374,7 +3427,8 @@ mod tests {
 
     #[test]
     fn test_tui_session_detail_d_deletes_only_viewed_session_and_r_resumes() {
-        let mut codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
+        let mut codex =
+            MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
         codex.preview_messages = vec![
             PreviewMessage {
                 role: "用户".to_string(),
@@ -3433,7 +3487,10 @@ mod tests {
         assert!(matches!(app.overlay, Some(Overlay::SessionDetail { .. })));
         app.handle_key(key(KeyCode::Char('r')));
         assert!(app.overlay.is_none());
-        let req = app.pending_resume.take().expect("pending_resume should be set");
+        let req = app
+            .pending_resume
+            .take()
+            .expect("pending_resume should be set");
         assert_eq!(req.source, ProviderKind::Codex);
         assert_eq!(req.session_id, "C");
         assert_eq!(req.command, vec!["codex", "resume", "C"]);
@@ -3454,8 +3511,14 @@ mod tests {
         // 1) Official Unknown session -> ConfirmDeleteStrict with unknown_count=1, local_targets empty, ignores A, no "本地删除" in title
         let codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
         let codex_deleted = Arc::clone(&codex.deleted);
-        let mut s_unknown_official =
-            make_session(ProviderKind::Codex, "cx-unk", 200, Some(100), "unknown codex", "/proj-a");
+        let mut s_unknown_official = make_session(
+            ProviderKind::Codex,
+            "cx-unk",
+            200,
+            Some(100),
+            "unknown codex",
+            "/proj-a",
+        );
         s_unknown_official.runtime_state = SessionRuntimeState::Unknown;
         s_unknown_official.status = "notLoaded".to_string();
 
@@ -3486,21 +3549,40 @@ mod tests {
         }
         // Pressing 'A' must be ignored
         app.handle_key(key(KeyCode::Char('A')));
-        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteStrict { .. })));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmDeleteStrict { .. })
+        ));
         assert!(codex_deleted.lock().unwrap().is_empty());
 
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| app.render(frame)).unwrap();
         let rendered = buffer_text(terminal.backend().buffer());
-        assert!(!rendered.contains("确认本地删除"), "must not show false local delete title: {rendered}");
+        assert!(
+            !rendered.contains("确认本地删除"),
+            "must not show false local delete title: {rendered}"
+        );
         assert!(rendered.contains("未知"), "rendered={rendered}");
-        assert!(rendered.contains("cx-unk") || rendered.contains("unknown codex"), "rendered={rendered}");
+        assert!(
+            rendered.contains("cx-unk") || rendered.contains("unknown codex"),
+            "rendered={rendered}"
+        );
 
         // 2) Claude Unknown local session -> BOTH local_targets.len() == 1 AND unknown_count == 1
-        let claude = MockProvider::new(ProviderKind::Claude, claude_caps(), PathBuf::from("/tmp/cl"));
-        let mut s_claude_unk =
-            make_session(ProviderKind::Claude, "cl-unk", 200, Some(100), "claude unk", "/proj-a");
+        let claude = MockProvider::new(
+            ProviderKind::Claude,
+            claude_caps(),
+            PathBuf::from("/tmp/cl"),
+        );
+        let mut s_claude_unk = make_session(
+            ProviderKind::Claude,
+            "cl-unk",
+            200,
+            Some(100),
+            "claude unk",
+            "/proj-a",
+        );
         s_claude_unk.runtime_state = SessionRuntimeState::Unknown;
         s_claude_unk.status = "unknown".to_string();
 
@@ -3531,15 +3613,39 @@ mod tests {
         }
         terminal.draw(|frame| app2.render(frame)).unwrap();
         let rendered2 = buffer_text(terminal.backend().buffer());
-        assert!(rendered2.contains("本地文件/目录删除"), "rendered2={rendered2}");
+        assert!(
+            rendered2.contains("本地文件/目录删除"),
+            "rendered2={rendered2}"
+        );
         assert!(rendered2.contains("运行状态未知"), "rendered2={rendered2}");
 
         // 3) Marking Idle Codex sessions in Project A, searching Project B, pressing d -> ConfirmDeleteStrict with hidden_count > 0, ignores A
         let codex3 = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c3"));
         let codex3_deleted = Arc::clone(&codex3.deleted);
-        let s_a1 = make_session(ProviderKind::Codex, "a1", 300, Some(50), "task in A1", "/proj-a");
-        let s_a2 = make_session(ProviderKind::Codex, "a2", 250, Some(50), "task in A2", "/proj-a");
-        let s_b1 = make_session(ProviderKind::Codex, "b1", 100, Some(50), "task in B", "/proj-b");
+        let s_a1 = make_session(
+            ProviderKind::Codex,
+            "a1",
+            300,
+            Some(50),
+            "task in A1",
+            "/proj-a",
+        );
+        let s_a2 = make_session(
+            ProviderKind::Codex,
+            "a2",
+            250,
+            Some(50),
+            "task in A2",
+            "/proj-a",
+        );
+        let s_b1 = make_session(
+            ProviderKind::Codex,
+            "b1",
+            100,
+            Some(50),
+            "task in B",
+            "/proj-b",
+        );
         let mut app3 = TuiApp::new(
             vec![Box::new(codex3)],
             vec![s_a1, s_a2, s_b1],
@@ -3564,7 +3670,10 @@ mod tests {
         // Context bar must show hidden marked count
         terminal.draw(|frame| app3.render(frame)).unwrap();
         let ctx_rendered = buffer_text(terminal.backend().buffer());
-        assert!(ctx_rendered.contains("已选:2(含隐藏:2)"), "ctx_rendered={ctx_rendered}");
+        assert!(
+            ctx_rendered.contains("已选:2(含隐藏:2)"),
+            "ctx_rendered={ctx_rendered}"
+        );
 
         // Press 'd' -> ConfirmDeleteStrict with hidden_count = 2 and ignores 'A'
         app3.handle_key(key(KeyCode::Char('d')));
@@ -3584,7 +3693,10 @@ mod tests {
             other => panic!("expected ConfirmDeleteStrict with hidden_count, got {other:?}"),
         }
         app3.handle_key(key(KeyCode::Char('A')));
-        assert!(matches!(app3.overlay, Some(Overlay::ConfirmDeleteStrict { .. })));
+        assert!(matches!(
+            app3.overlay,
+            Some(Overlay::ConfirmDeleteStrict { .. })
+        ));
         assert!(codex3_deleted.lock().unwrap().is_empty());
 
         terminal.draw(|frame| app3.render(frame)).unwrap();
@@ -3607,7 +3719,14 @@ mod tests {
             },
             PathBuf::from("/tmp/agy"),
         );
-        let mut s_agy = make_session(ProviderKind::Agy, "agy-1", 200, Some(4096), "agy task", "/cur");
+        let mut s_agy = make_session(
+            ProviderKind::Agy,
+            "agy-1",
+            200,
+            Some(4096),
+            "agy task",
+            "/cur",
+        );
         s_agy.has_official_delete = true;
         s_agy.has_local_delete = false;
         s_agy.is_current_dir = true;
@@ -3629,17 +3748,40 @@ mod tests {
         );
 
         // 2) Codex running / idle / archived for archive tests
-        let codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/codex"));
+        let codex = MockProvider::new(
+            ProviderKind::Codex,
+            codex_caps(),
+            PathBuf::from("/tmp/codex"),
+        );
         let codex_archived = Arc::clone(&codex.archived);
-        let mut s_running =
-            make_session(ProviderKind::Codex, "cx-run", 300, Some(100), "running", "/other");
+        let mut s_running = make_session(
+            ProviderKind::Codex,
+            "cx-run",
+            300,
+            Some(100),
+            "running",
+            "/other",
+        );
         s_running.runtime_state = SessionRuntimeState::Running;
         s_running.status = "active".to_string();
 
-        let s_idle = make_session(ProviderKind::Codex, "cx-idle", 250, Some(100), "idle", "/other");
+        let s_idle = make_session(
+            ProviderKind::Codex,
+            "cx-idle",
+            250,
+            Some(100),
+            "idle",
+            "/other",
+        );
 
-        let mut s_arch =
-            make_session(ProviderKind::Codex, "cx-arch", 200, Some(100), "arch", "/other");
+        let mut s_arch = make_session(
+            ProviderKind::Codex,
+            "cx-arch",
+            200,
+            Some(100),
+            "arch",
+            "/other",
+        );
         s_arch.state = "archived".to_string();
         s_arch.status = "archived".to_string();
         s_arch.runtime_state = SessionRuntimeState::Archived;
@@ -3656,10 +3798,16 @@ mod tests {
         // Delete agy-1 (which is first because is_current_dir = true)
         app.handle_key(key(KeyCode::Char(' '))); // mark agy-1
         app.handle_key(key(KeyCode::Char('d')));
-        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteOfficial { .. })));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmDeleteOfficial { .. })
+        ));
         app.handle_key(key(KeyCode::Char('y')));
 
-        assert!(!app.marked.contains(&(ProviderKind::Agy, "agy-1".to_string())));
+        assert!(
+            !app.marked
+                .contains(&(ProviderKind::Agy, "agy-1".to_string()))
+        );
         let agy_after = app
             .sessions
             .iter()
@@ -3669,7 +3817,10 @@ mod tests {
         assert_eq!(agy_after.state, "orphan");
         assert!(agy_after.is_current_dir);
         let msg = app.status_message.as_deref().unwrap_or("");
-        assert!(msg.contains("orphan") || msg.contains("孤儿"), "status={msg}");
+        assert!(
+            msg.contains("orphan") || msg.contains("孤儿"),
+            "status={msg}"
+        );
 
         // Mark all 3 Codex sessions and press 'a':
         // visible order (Smart): agy-1 (cur), cx-run (300), cx-idle (250), cx-arch (200)
@@ -3685,16 +3836,31 @@ mod tests {
             codex_archived.lock().unwrap().as_slice(),
             &["cx-idle", "cx-arch"]
         );
-        let run_after = app.sessions.iter().find(|s| s.session_id == "cx-run").unwrap();
+        let run_after = app
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "cx-run")
+            .unwrap();
         assert_eq!(run_after.runtime_state, SessionRuntimeState::Running);
-        let idle_after = app.sessions.iter().find(|s| s.session_id == "cx-idle").unwrap();
+        let idle_after = app
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "cx-idle")
+            .unwrap();
         assert_eq!(idle_after.state, "archived");
         assert_eq!(idle_after.runtime_state, SessionRuntimeState::Archived);
-        let arch_after = app.sessions.iter().find(|s| s.session_id == "cx-arch").unwrap();
+        let arch_after = app
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "cx-arch")
+            .unwrap();
         assert_eq!(arch_after.state, "active");
         assert_ne!(arch_after.runtime_state, SessionRuntimeState::Archived);
         let arch_msg = app.status_message.as_deref().unwrap_or("");
-        assert!(arch_msg.contains("运行") && arch_msg.contains("1"), "status={arch_msg}");
+        assert!(
+            arch_msg.contains("运行") && arch_msg.contains("1"),
+            "status={arch_msg}"
+        );
     }
 
     #[test]
@@ -3766,9 +3932,30 @@ mod tests {
         let agy_discovered = Arc::clone(&agy.discovered_sessions);
 
         let initial = vec![
-            make_session(ProviderKind::Codex, "c-old", 300, Some(10), "old", &dir_filter_str),
-            make_session(ProviderKind::Codex, "c-track", 100, Some(10), "track", &launch_cwd_str),
-            make_session(ProviderKind::Agy, "a-keep", 200, Some(10), "agy", &dir_filter_str),
+            make_session(
+                ProviderKind::Codex,
+                "c-old",
+                300,
+                Some(10),
+                "old",
+                &dir_filter_str,
+            ),
+            make_session(
+                ProviderKind::Codex,
+                "c-track",
+                100,
+                Some(10),
+                "track",
+                &launch_cwd_str,
+            ),
+            make_session(
+                ProviderKind::Agy,
+                "a-keep",
+                200,
+                Some(10),
+                "agy",
+                &dir_filter_str,
+            ),
         ];
 
         let mut app = TuiApp::new(
@@ -3794,8 +3981,10 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
 
         // Seed stale + valid marked keys, data_advice_cache, and cursor on "c-track"
-        app.marked.insert((ProviderKind::Codex, "stale-id".to_string()));
-        app.marked.insert((ProviderKind::Codex, "c-track".to_string()));
+        app.marked
+            .insert((ProviderKind::Codex, "stale-id".to_string()));
+        app.marked
+            .insert((ProviderKind::Codex, "c-track".to_string()));
         app.data_advice_cache.insert(0, vec!["cached".to_string()]);
         let track_pos = app
             .visible_sessions()
@@ -3806,8 +3995,22 @@ mod tests {
 
         // Refresh returns c-track with newer timestamp and different order; c-old disappears
         *codex_discovered.lock().unwrap() = vec![
-            make_session(ProviderKind::Codex, "c-new", 500, Some(10), "new", &dir_filter_str),
-            make_session(ProviderKind::Codex, "c-track", 600, Some(10), "track", &launch_cwd_str),
+            make_session(
+                ProviderKind::Codex,
+                "c-new",
+                500,
+                Some(10),
+                "new",
+                &dir_filter_str,
+            ),
+            make_session(
+                ProviderKind::Codex,
+                "c-track",
+                600,
+                Some(10),
+                "track",
+                &launch_cwd_str,
+            ),
         ];
         *agy_discovered.lock().unwrap() = vec![make_session(
             ProviderKind::Agy,
@@ -3829,8 +4032,14 @@ mod tests {
             &[Some(dir_filter.clone())]
         );
         assert!(app.data_advice_cache.is_empty());
-        assert!(!app.marked.contains(&(ProviderKind::Codex, "stale-id".to_string())));
-        assert!(app.marked.contains(&(ProviderKind::Codex, "c-track".to_string())));
+        assert!(
+            !app.marked
+                .contains(&(ProviderKind::Codex, "stale-id".to_string()))
+        );
+        assert!(
+            app.marked
+                .contains(&(ProviderKind::Codex, "c-track".to_string()))
+        );
 
         let track_refreshed = app
             .sessions
@@ -3919,8 +4128,14 @@ mod tests {
         assert!(matches!(app.overlay, Some(Overlay::SessionDetail { .. })));
         terminal.draw(|frame| app.render(frame)).unwrap();
         let detail_rendered = buffer_text(terminal.backend().buffer());
-        assert!(detail_rendered.contains("r 恢复"), "detail={detail_rendered}");
-        assert!(detail_rendered.contains("d 删除"), "detail={detail_rendered}");
+        assert!(
+            detail_rendered.contains("r 恢复"),
+            "detail={detail_rendered}"
+        );
+        assert!(
+            detail_rendered.contains("d 删除"),
+            "detail={detail_rendered}"
+        );
         assert!(detail_rendered.contains("Esc"), "detail={detail_rendered}");
     }
 
@@ -4002,18 +4217,27 @@ mod tests {
 
         // First delete codex session with 'A' (sets delete_confirm_all = true)
         app.handle_key(key(KeyCode::Char('d')));
-        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteOfficial { .. })));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmDeleteOfficial { .. })
+        ));
         app.handle_key(key(KeyCode::Char('A')));
         assert!(app.delete_confirm_all);
         assert_eq!(codex_deleted.lock().unwrap().as_slice(), &["c1"]);
 
         // Now press 'd' on the remaining agy session -> MUST open ConfirmDeleteStrict
         app.handle_key(key(KeyCode::Char('d')));
-        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteStrict { .. })));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmDeleteStrict { .. })
+        ));
 
         // Pressing 'A' MUST NOT confirm or close modal
         app.handle_key(key(KeyCode::Char('A')));
-        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteStrict { .. })));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmDeleteStrict { .. })
+        ));
         assert!(agy_deleted.lock().unwrap().is_empty());
 
         // Pressing explicit 'y' confirms and deletes agy session
@@ -4038,7 +4262,8 @@ mod tests {
         fs::create_dir_all(&claude_proj_entry).unwrap();
 
         let codex = MockProvider::new(ProviderKind::Codex, codex_caps(), codex_root);
-        let mut claude = MockProvider::new(ProviderKind::Claude, claude_caps(), claude_root.clone());
+        let mut claude =
+            MockProvider::new(ProviderKind::Claude, claude_caps(), claude_root.clone());
         let purge_calls = Arc::clone(&claude.purge_calls);
 
         let now = Utc.timestamp_opt(500, 0).single().unwrap();
@@ -4110,8 +4335,10 @@ mod tests {
             None,
             String::new(),
         );
-        app.marked.insert((ProviderKind::Claude, "cl-match".to_string()));
-        app.marked.insert((ProviderKind::Claude, "cl-other".to_string()));
+        app.marked
+            .insert((ProviderKind::Claude, "cl-match".to_string()));
+        app.marked
+            .insert((ProviderKind::Claude, "cl-other".to_string()));
 
         // Tab opens virtual provider-root list
         app.handle_key(key(KeyCode::Tab));
@@ -4156,8 +4383,14 @@ mod tests {
 
         let remaining_ids: Vec<&str> = app.sessions.iter().map(|s| s.session_id.as_str()).collect();
         assert_eq!(remaining_ids, vec!["cl-other", "cx-same-cwd"]);
-        assert!(!app.marked.contains(&(ProviderKind::Claude, "cl-match".to_string())));
-        assert!(app.marked.contains(&(ProviderKind::Claude, "cl-other".to_string())));
+        assert!(
+            !app.marked
+                .contains(&(ProviderKind::Claude, "cl-match".to_string()))
+        );
+        assert!(
+            app.marked
+                .contains(&(ProviderKind::Claude, "cl-other".to_string()))
+        );
 
         // Verify Running Claude session blocks purge before calling purge_project
         let mut running_claude = make_session(
@@ -4173,7 +4406,10 @@ mod tests {
         app.handle_key(key(KeyCode::Char('d')));
         assert!(app.overlay.is_none());
         let block_msg = app.status_message.as_deref().unwrap_or("");
-        assert!(block_msg.contains("运行") && block_msg.contains("purge"), "msg={block_msg}");
+        assert!(
+            block_msg.contains("运行") && block_msg.contains("purge"),
+            "msg={block_msg}"
+        );
         assert_eq!(purge_calls.lock().unwrap().len(), 2);
 
         // Verify Data -> "会话" resets quick_filter and clears session_query
@@ -4331,7 +4567,14 @@ mod tests {
             }],
         );
 
-        let mut app = TuiApp::new(vec![Box::new(provider)], Vec::new(), false, None, None, String::new());
+        let mut app = TuiApp::new(
+            vec![Box::new(provider)],
+            Vec::new(),
+            false,
+            None,
+            None,
+            String::new(),
+        );
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.data_dir.as_deref(), Some(root.as_path()));
 
@@ -4399,16 +4642,18 @@ mod tests {
     #[test]
     fn test_tui_sort_anchoring_modifier_guard_and_zero_count_omission() {
         // 1) Sort cursor anchoring in Sessions view and Data view
-        let mut codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
+        let mut codex =
+            MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
         let mut s_fail = make_session(ProviderKind::Codex, "c-fail", 300, Some(100), "Zeta", "/z");
         let s_mid = make_session(ProviderKind::Codex, "c-mid", 200, Some(500), "Alpha", "/a");
         let s_low = make_session(ProviderKind::Codex, "c-low", 100, Some(50), "Middle", "/m");
         s_fail.runtime_state = SessionRuntimeState::Idle;
 
-        codex.delete_overrides.lock().unwrap().insert(
-            "c-fail".to_string(),
-            ActionResult::err("server rejected"),
-        );
+        codex
+            .delete_overrides
+            .lock()
+            .unwrap()
+            .insert("c-fail".to_string(), ActionResult::err("server rejected"));
 
         let now = Utc.timestamp_opt(100, 0).single().unwrap();
         codex.data_map.insert(
@@ -4453,7 +4698,10 @@ mod tests {
         );
         // Select c-mid (index 1 under Smart desc)
         app.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(app.visible_sessions()[app.session_selected].session_id, "c-mid");
+        assert_eq!(
+            app.visible_sessions()[app.session_selected].session_id,
+            "c-mid"
+        );
 
         // Sort by Title desc ('5'), reverse ('o'), next sort ('>'), size ('3'): cursor stays anchored on c-mid!
         for k in [
@@ -4471,11 +4719,17 @@ mod tests {
 
         // Data sort cursor anchoring
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.visible_data_entries()[app.data_selected].path, PathBuf::from("/tmp/c/big"));
+        assert_eq!(
+            app.visible_data_entries()[app.data_selected].path,
+            PathBuf::from("/tmp/c/big")
+        );
         app.handle_key(key(KeyCode::Char('1'))); // Name desc: big before alpha
         app.handle_key(key(KeyCode::Char('o'))); // Name asc: alpha before big -> big moves to index 1
         assert_eq!(app.data_selected, 1);
-        assert_eq!(app.visible_data_entries()[app.data_selected].path, PathBuf::from("/tmp/c/big"));
+        assert_eq!(
+            app.visible_data_entries()[app.data_selected].path,
+            PathBuf::from("/tmp/c/big")
+        );
         app.handle_key(key(KeyCode::Tab));
 
         // 2) Alt / Super modifier keys must be ignored on single-char commands & overlays & search
@@ -4490,7 +4744,10 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
         assert!(app.overlay.is_none(), "Alt+d must not open delete confirm");
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::SUPER));
-        assert!(app.overlay.is_none(), "Super+d must not open delete confirm");
+        assert!(
+            app.overlay.is_none(),
+            "Super+d must not open delete confirm"
+        );
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
         assert!(!app.should_quit, "Alt+q must not quit");
         app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT));
@@ -4498,7 +4755,10 @@ mod tests {
 
         app.handle_key(key(KeyCode::Char('/')));
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
-        assert!(app.search_input.is_empty(), "Alt+x must not insert into search input");
+        assert!(
+            app.search_input.is_empty(),
+            "Alt+x must not insert into search input"
+        );
         app.handle_key(key(KeyCode::Esc));
 
         // Re-select c-fail (Esc in search resets cursor to 0) and open ConfirmDeleteOfficial
@@ -4509,9 +4769,15 @@ mod tests {
             .unwrap();
         app.session_selected = fail_pos_after;
         app.handle_key(key(KeyCode::Char('d')));
-        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteOfficial { .. })));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmDeleteOfficial { .. })
+        ));
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
-        assert!(matches!(app.overlay, Some(Overlay::ConfirmDeleteOfficial { .. })));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmDeleteOfficial { .. })
+        ));
 
         // 3) Confirm with 'y': delete fails -> status message omits "已删除 0 个会话"
         app.handle_key(key(KeyCode::Char('y')));
@@ -4521,7 +4787,14 @@ mod tests {
 
         // Archive failure -> status message omits "已归档/恢复 0 个会话"
         let running_codex = {
-            let mut s = make_session(ProviderKind::Codex, "c-arch-fail", 400, Some(10), "arch", "/a");
+            let mut s = make_session(
+                ProviderKind::Codex,
+                "c-arch-fail",
+                400,
+                Some(10),
+                "arch",
+                "/a",
+            );
             s.runtime_state = SessionRuntimeState::Idle;
             s
         };
@@ -4537,17 +4810,39 @@ mod tests {
         // Instead verify via a provider whose capability says can_archive=true but toggle_archive returns err:
         struct FailingArchiveProvider(MockProvider);
         impl Provider for FailingArchiveProvider {
-            fn kind(&self) -> ProviderKind { self.0.kind() }
-            fn label(&self) -> &'static str { self.0.label() }
-            fn capabilities(&self) -> ProviderCapabilities { self.0.capabilities() }
-            fn root_dir(&self) -> PathBuf { self.0.root_dir() }
-            fn discover_sessions(&self, d: Option<&Path>, p: &dyn Fn(String)) -> DiscoveryResult { self.0.discover_sessions(d, p) }
-            fn delete_session(&self, s: &Session, a: bool) -> ActionResult { self.0.delete_session(s, a) }
-            fn toggle_archive(&self, _s: &Session) -> ActionResult { ActionResult::err("archive boom") }
-            fn resume_command(&self, s: &Session) -> Result<Vec<String>, String> { self.0.resume_command(s) }
-            fn list_data_entries(&self, d: &Path) -> io::Result<Vec<DataEntry>> { self.0.list_data_entries(d) }
-            fn data_advice(&self, e: &[DataEntry]) -> Vec<String> { self.0.data_advice(e) }
-            fn purge_project(&self, t: &str, dry: bool) -> ActionResult { self.0.purge_project(t, dry) }
+            fn kind(&self) -> ProviderKind {
+                self.0.kind()
+            }
+            fn label(&self) -> &'static str {
+                self.0.label()
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                self.0.capabilities()
+            }
+            fn root_dir(&self) -> PathBuf {
+                self.0.root_dir()
+            }
+            fn discover_sessions(&self, d: Option<&Path>, p: &dyn Fn(String)) -> DiscoveryResult {
+                self.0.discover_sessions(d, p)
+            }
+            fn delete_session(&self, s: &Session, a: bool) -> ActionResult {
+                self.0.delete_session(s, a)
+            }
+            fn toggle_archive(&self, _s: &Session) -> ActionResult {
+                ActionResult::err("archive boom")
+            }
+            fn resume_command(&self, s: &Session) -> Result<Vec<String>, String> {
+                self.0.resume_command(s)
+            }
+            fn list_data_entries(&self, d: &Path) -> io::Result<Vec<DataEntry>> {
+                self.0.list_data_entries(d)
+            }
+            fn data_advice(&self, e: &[DataEntry]) -> Vec<String> {
+                self.0.data_advice(e)
+            }
+            fn purge_project(&self, dir: &Path, t: &str, dry: bool) -> ActionResult {
+                self.0.purge_project(dir, t, dry)
+            }
         }
         agy_like_codex.kind = ProviderKind::Codex;
         let mut app_arch = TuiApp::new(
@@ -4560,7 +4855,10 @@ mod tests {
         );
         app_arch.handle_key(key(KeyCode::Char('a')));
         let arch_status = app_arch.status_message.as_deref().unwrap_or("");
-        assert!(!arch_status.contains("已归档/恢复 0 个"), "status={arch_status}");
+        assert!(
+            !arch_status.contains("已归档/恢复 0 个"),
+            "status={arch_status}"
+        );
         assert!(arch_status.contains("失败 1 个"), "status={arch_status}");
     }
 
@@ -4570,14 +4868,33 @@ mod tests {
 
         // 1a) Moderate wrapped metadata (13-14 visual rows on 80x24 without compacting):
         //     wrapped row accounting must shrink `avail_rows` so LATEST_VISIBLE_TURN is not pushed off-screen.
-        let mut codex = MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
+        let mut codex =
+            MockProvider::new(ProviderKind::Codex, codex_caps(), PathBuf::from("/tmp/c"));
         codex.preview_messages = vec![
-            PreviewMessage { role: "用户".to_string(), text: "First prompt".to_string() },
-            PreviewMessage { role: "助手".to_string(), text: "Turn 2".to_string() },
-            PreviewMessage { role: "用户".to_string(), text: "Turn 3".to_string() },
-            PreviewMessage { role: "助手".to_string(), text: "Turn 4".to_string() },
-            PreviewMessage { role: "用户".to_string(), text: "Turn 5".to_string() },
-            PreviewMessage { role: "助手".to_string(), text: "LATEST_VISIBLE_TURN".to_string() },
+            PreviewMessage {
+                role: "用户".to_string(),
+                text: "First prompt".to_string(),
+            },
+            PreviewMessage {
+                role: "助手".to_string(),
+                text: "Turn 2".to_string(),
+            },
+            PreviewMessage {
+                role: "用户".to_string(),
+                text: "Turn 3".to_string(),
+            },
+            PreviewMessage {
+                role: "助手".to_string(),
+                text: "Turn 4".to_string(),
+            },
+            PreviewMessage {
+                role: "用户".to_string(),
+                text: "Turn 5".to_string(),
+            },
+            PreviewMessage {
+                role: "助手".to_string(),
+                text: "LATEST_VISIBLE_TURN".to_string(),
+            },
         ];
         let mut wrap_sess = make_session(
             ProviderKind::Codex,
@@ -4609,13 +4926,20 @@ mod tests {
         assert!(detail.contains("r 恢复"), "detail={detail}");
 
         // 1b) Extreme huge metadata (> body_h) compacts long fields so LATEST_VISIBLE_TURN + footer still fit on 80x24
-        if let Some(Overlay::SessionDetail { ref mut session, .. }) = app.overlay {
+        if let Some(Overlay::SessionDetail {
+            ref mut session, ..
+        }) = app.overlay
+        {
             session.title = "极长会话标题".repeat(15);
-            session.cwd = "/Users/someone/very/long/nested/project/directory/path/for/wrapping/test".to_string();
+            session.cwd =
+                "/Users/someone/very/long/nested/project/directory/path/for/wrapping/test"
+                    .to_string();
             session.path = Some(PathBuf::from(
                 "/Users/someone/.codex/sessions/2026/12/14/very-long-rollout-filename-for-wrap-check.jsonl",
             ));
-            session.size_error = Some("这是一段非常长的大小说明文字用于触发多行自动换行从而验证视觉行数计算".to_string());
+            session.size_error = Some(
+                "这是一段非常长的大小说明文字用于触发多行自动换行从而验证视觉行数计算".to_string(),
+            );
         }
         terminal.draw(|frame| app.render(frame)).unwrap();
         let huge_detail = buffer_text(terminal.backend().buffer());
@@ -4627,9 +4951,25 @@ mod tests {
 
         // 2) ConfirmDeleteStrict lists local_targets BEFORE official_targets in preview
         let official_many: Vec<Session> = (0..4)
-            .map(|i| make_session(ProviderKind::Codex, &format!("off-{i}"), 100, Some(10), &format!("Official-{i}"), "/a"))
+            .map(|i| {
+                make_session(
+                    ProviderKind::Codex,
+                    &format!("off-{i}"),
+                    100,
+                    Some(10),
+                    &format!("Official-{i}"),
+                    "/a",
+                )
+            })
             .collect();
-        let local_target = make_session(ProviderKind::Claude, "loc-0", 100, Some(10), "LocalHighRisk", "/b");
+        let local_target = make_session(
+            ProviderKind::Claude,
+            "loc-0",
+            100,
+            Some(10),
+            "LocalHighRisk",
+            "/b",
+        );
         app.overlay = Some(Overlay::ConfirmDeleteStrict {
             official_targets: official_many,
             local_targets: vec![local_target],
@@ -4656,7 +4996,8 @@ mod tests {
         fs::write(&ghost_path, b"{}").unwrap();
 
         let claude = MockProvider::new(ProviderKind::Claude, claude_caps(), claude_root);
-        let mut ghost_sess = make_session(ProviderKind::Claude, "ghost-1", 100, Some(10), "ghost", "");
+        let mut ghost_sess =
+            make_session(ProviderKind::Claude, "ghost-1", 100, Some(10), "ghost", "");
         ghost_sess.path = Some(ghost_path);
         let mut purge_app = TuiApp::new(
             vec![Box::new(claude)],
@@ -4702,12 +5043,24 @@ mod tests {
         // 5) trigger_archive preserves is_current_dir when updated_session is Some(u)
         struct UpdatedArchiveProvider(MockProvider);
         impl Provider for UpdatedArchiveProvider {
-            fn kind(&self) -> ProviderKind { self.0.kind() }
-            fn label(&self) -> &'static str { self.0.label() }
-            fn capabilities(&self) -> ProviderCapabilities { self.0.capabilities() }
-            fn root_dir(&self) -> PathBuf { self.0.root_dir() }
-            fn discover_sessions(&self, d: Option<&Path>, p: &dyn Fn(String)) -> DiscoveryResult { self.0.discover_sessions(d, p) }
-            fn delete_session(&self, s: &Session, a: bool) -> ActionResult { self.0.delete_session(s, a) }
+            fn kind(&self) -> ProviderKind {
+                self.0.kind()
+            }
+            fn label(&self) -> &'static str {
+                self.0.label()
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                self.0.capabilities()
+            }
+            fn root_dir(&self) -> PathBuf {
+                self.0.root_dir()
+            }
+            fn discover_sessions(&self, d: Option<&Path>, p: &dyn Fn(String)) -> DiscoveryResult {
+                self.0.discover_sessions(d, p)
+            }
+            fn delete_session(&self, s: &Session, a: bool) -> ActionResult {
+                self.0.delete_session(s, a)
+            }
             fn toggle_archive(&self, s: &Session) -> ActionResult {
                 let mut u = s.clone();
                 u.state = "archived".to_string();
@@ -4716,10 +5069,18 @@ mod tests {
                 u.is_current_dir = false;
                 ActionResult::ok_updated("archived", u)
             }
-            fn resume_command(&self, s: &Session) -> Result<Vec<String>, String> { self.0.resume_command(s) }
-            fn list_data_entries(&self, d: &Path) -> io::Result<Vec<DataEntry>> { self.0.list_data_entries(d) }
-            fn data_advice(&self, e: &[DataEntry]) -> Vec<String> { self.0.data_advice(e) }
-            fn purge_project(&self, t: &str, dry: bool) -> ActionResult { self.0.purge_project(t, dry) }
+            fn resume_command(&self, s: &Session) -> Result<Vec<String>, String> {
+                self.0.resume_command(s)
+            }
+            fn list_data_entries(&self, d: &Path) -> io::Result<Vec<DataEntry>> {
+                self.0.list_data_entries(d)
+            }
+            fn data_advice(&self, e: &[DataEntry]) -> Vec<String> {
+                self.0.data_advice(e)
+            }
+            fn purge_project(&self, dir: &Path, t: &str, dry: bool) -> ActionResult {
+                self.0.purge_project(dir, t, dry)
+            }
         }
         let mut cur_cx = make_session(ProviderKind::Codex, "cx-cur", 100, Some(10), "cur", "/proj");
         cur_cx.is_current_dir = true;
@@ -4736,7 +5097,10 @@ mod tests {
             String::new(),
         );
         arch_cur_app.handle_key(key(KeyCode::Char('a')));
-        assert_eq!(arch_cur_app.sessions[0].runtime_state, SessionRuntimeState::Archived);
+        assert_eq!(
+            arch_cur_app.sessions[0].runtime_state,
+            SessionRuntimeState::Archived
+        );
         assert!(arch_cur_app.sessions[0].is_current_dir);
     }
 
@@ -4750,10 +5114,18 @@ mod tests {
             fail_list: Arc<AtomicBool>,
         }
         impl Provider for ToggleFailListProvider {
-            fn kind(&self) -> ProviderKind { self.inner.kind() }
-            fn label(&self) -> &'static str { self.inner.label() }
-            fn capabilities(&self) -> ProviderCapabilities { self.inner.capabilities() }
-            fn root_dir(&self) -> PathBuf { self.inner.root_dir() }
+            fn kind(&self) -> ProviderKind {
+                self.inner.kind()
+            }
+            fn label(&self) -> &'static str {
+                self.inner.label()
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                self.inner.capabilities()
+            }
+            fn root_dir(&self) -> PathBuf {
+                self.inner.root_dir()
+            }
             fn discover_sessions(&self, d: Option<&Path>, p: &dyn Fn(String)) -> DiscoveryResult {
                 self.inner.discover_sessions(d, p)
             }
@@ -4776,8 +5148,8 @@ mod tests {
             fn data_advice(&self, e: &[DataEntry]) -> Vec<String> {
                 self.inner.data_advice(e)
             }
-            fn purge_project(&self, t: &str, dry: bool) -> ActionResult {
-                self.inner.purge_project(t, dry)
+            fn purge_project(&self, dir: &Path, t: &str, dry: bool) -> ActionResult {
+                self.inner.purge_project(dir, t, dry)
             }
         }
 
@@ -4856,7 +5228,8 @@ mod tests {
         let purge_status = app.status_message.as_deref().unwrap_or("");
         assert!(purge_status.contains("已清理项目"), "status={purge_status}");
         assert!(
-            purge_status.contains("读取目录失败") && purge_status.contains("permission denied test"),
+            purge_status.contains("读取目录失败")
+                && purge_status.contains("permission denied test"),
             "execute_purge must append refresh error, got: {purge_status}"
         );
     }

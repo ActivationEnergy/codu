@@ -140,6 +140,7 @@ fn test_cli_end_to_end_json_plain_query_allow_local_and_smart_sort() {
         "agy",
         r#"#!/bin/sh
 if [ "$1" = "conversations" ] && [ "$2" = "list" ]; then
+    printf "Saved conversations: 1 (total 10 KB)\n\n"
     printf "ID        SIZE   MODIFIED          STATUS   TITLE\n"
     printf "agy-pb-1  10 KB  2026-12-06 01:00  paused   AGY pb current dir\n"
     exit 0
@@ -266,7 +267,10 @@ exit 1
     assert_eq!(allow_by_id["agy-orphan-1"]["deletable"], true);
     assert_eq!(allow_by_id["claude-idle-1"]["delete_mode"], "local");
     assert_eq!(allow_by_id["claude-idle-1"]["deletable"], true);
-    assert_eq!(allow_by_id["claude-run-1"]["delete_mode"], "blocked_running");
+    assert_eq!(
+        allow_by_id["claude-run-1"]["delete_mode"],
+        "blocked_running"
+    );
     assert_eq!(allow_by_id["claude-run-1"]["deletable"], false);
 
     // D) --plain 9-column TSV output & normalized runtime_state in column 3
@@ -361,7 +365,10 @@ exit 1
     );
 
     // Non-TTY default (without --json or --plain) uses TSV + -q + smart sort
-    let nontty_cwd = base_cmd(&project_cur).args(["-q", "cwd:."]).output().unwrap();
+    let nontty_cwd = base_cmd(&project_cur)
+        .args(["-q", "cwd:."])
+        .output()
+        .unwrap();
     assert!(nontty_cwd.status.success());
     let nontty_text = String::from_utf8(nontty_cwd.stdout).unwrap();
     let nontty_lines: Vec<&str> = nontty_text.lines().collect();
@@ -386,7 +393,13 @@ fn test_cli_custom_agy_home_and_claude_home_isolation() {
     fs::create_dir_all(&mismatched_claude_config).unwrap();
 
     // Seed AGY `.pb + brain` in custom AGY_HOME (mismatched with HOME/.gemini/antigravity-cli)
-    fs::write(custom_agy_home.join("conversations").join("agy-custom-1.pb"), b"pb").unwrap();
+    fs::write(
+        custom_agy_home
+            .join("conversations")
+            .join("agy-custom-1.pb"),
+        b"pb",
+    )
+    .unwrap();
     let agy_logs = custom_agy_home
         .join("brain")
         .join("agy-custom-1")
@@ -436,7 +449,10 @@ fn test_cli_custom_agy_home_and_claude_home_isolation() {
     let sentinel_claude = write_executable_script(
         &bin_dir,
         "claude",
-        &format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", claude_invoked.display()),
+        &format!(
+            "#!/bin/sh\ntouch \"{}\"\nexit 0\n",
+            claude_invoked.display()
+        ),
     );
 
     let bin = env!("CARGO_BIN_EXE_codu");

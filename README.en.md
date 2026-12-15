@@ -12,11 +12,11 @@ This is an unofficial community project and is not affiliated with OpenAI, Googl
 ## Features
 
 - **Single-binary Rust + `ratatui` TUI**: `ncdu`-style full-screen terminal UI with arrow-key and `j` / `k` navigation across macOS, Linux, and Windows
-- **Parallel multi-provider discovery**: scans Codex, AGY, and Claude Code concurrently at startup and merges sessions sorted by latest update time
-- **Source filtering & sorting**: dedicated `SRC` column, `s` cycles source filter (all / Codex / AGY / Claude), `1`–`6` sort by state, size, update time, title, working directory, or source
+- **Smart sorting** puts sessions in the launch directory first, newest first within each group. With no matches, all sessions sort by update time.
+- **Find and preview** sessions with `s` for source, `f` for filters and `/` for search. Press `Enter` to preview. In details, `r` and `d` act only on that session.
 - **Multi-root Data view**: `Tab` switches between Sessions and Data; with multiple providers enabled, Data starts at a virtual provider-root list (`$CODEX_HOME`, `$AGY_HOME`, `$CLAUDE_HOME`), `Enter` drills in, `h`/`←` navigates back
 - **Claude Code project-level `purge`**: inside Claude's `projects/` directory, press `d` on a project to run `claude purge --dry-run` preview first, then confirm `claude purge --yes` and prune matching in-memory sessions automatically
-- **Layered safety model**: Codex uses official delete APIs; AGY and Claude Code single-session local deletion is disabled by default and requires `--allow-local-delete` (clearly badged as `[允许本地删除]` in the top bar)
+- **Deletion policy** appears next to runtime state in `STATUS` and `DEL`. Codex and AGY main records use official commands. Claude transcripts and orphan AGY directories require explicit local opt-in.
 - **Resume & scriptable export**: press `r` to resume the selected session directly; supports `--plain` (TSV) and `--json` non-interactive output
 
 ## Requirements
@@ -64,7 +64,10 @@ codu --source codex --source claude
 # Browse sessions whose working directory matches exactly
 codu /path/to/project
 
-# Opt in to restricted local deletion for providers without an official single-session delete CLI
+# Combine query terms. cwd:. means the current directory
+codu --json -q "src:agy status:idle cwd:."
+
+# Allow local cleanup of Claude transcripts and AGY orphan directories
 codu --allow-local-delete
 
 # Tab-separated or JSON output
@@ -84,7 +87,8 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | --- | --- |
 | `DIRECTORY` | Optional. Only list sessions with an exact matching working directory |
 | `--source <SOURCE>` | Filter providers (`codex` \| `agy` \| `claude`, repeatable; defaults to all) |
-| `--allow-local-delete` | Allow restricted local file/directory deletion for providers without an official delete command |
+| `-q`, `--query` | Match all space-separated terms. Supports `src:`, `status:`, `state:`, `cwd:` and `del:` |
+| `--allow-local-delete` | Allow local deletion of Claude transcripts and AGY orphan directories |
 | `--plain` | Print tab-separated rows instead of opening the full-screen UI |
 | `--json` | Print complete JSON (including `source`, `size_bytes`, and `path`) |
 | `--verbose` | Print provider fallback notes and warnings to stderr |
@@ -101,7 +105,9 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | `PgUp` / `PgDn`, `g` / `G` | Page up/down, jump to first/last row |
 | `Tab` | Switch between Sessions and Data (preserving sort, search, and position per view) |
 | `s` | Cycle source filter in Sessions view (all → each enabled provider → all) |
-| `/` | Search the current view; press `Enter` to confirm |
+| `f` | Cycle through all, current directory, deletable and running |
+| `Ctrl+R` | Refresh sessions or the current data directory. Returning from resume refreshes that provider automatically. |
+| `/` | Search the current view, then press `Enter` |
 | `Esc` | Close details; cancel search input or clear active search filter |
 | `Space` | Mark or unmark a session for batch `a` / `d` actions |
 | `Enter` / `l` / `→` | Open session details, or enter directory / view file info in Data view |
@@ -113,12 +119,14 @@ Usage: codu [OPTIONS] [DIRECTORY]
 
 | Key | Sessions sort column | Data sort column |
 | --- | --- | --- |
-| `1` | `STATE` | `NAME` |
-| `2` | `SIZE` | `SIZE` |
-| `3` | `UPDATED` | `UPDATED` |
-| `4` | `NAME / INTRO` | `ACTION` / `STATUS` |
-| `5` | `CWD` | — |
-| `6` | `SRC` | — |
+| `0` | Smart | — |
+| `1` | `STATUS` | `NAME` |
+| `2` | `DEL` | `SIZE` |
+| `3` | `SIZE` | `UPDATED` |
+| `4` | `UPDATED` | `ACTION` / `STATUS` |
+| `5` | `NAME / INTRO` | — |
+| `6` | `CWD` | — |
+| `7` | `SRC` | — |
 | `<` / `>` (`,` / `.`) | Previous / next sort column | Previous / next sort column |
 | `o` | Toggle ascending `↑` / descending `↓` | Toggle ascending `↑` / descending `↓` |
 
@@ -131,23 +139,23 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | `r` | Sessions | Suspend TUI and resume the current session (omits `cwd` when the recorded directory no longer exists) |
 | `d` | Data | On `action=会话`, jump to Sessions filtered to that provider sorted by size desc; on Claude `projects/<proj>`, run `purge` preview & cleanup |
 
-Delete confirmation rules:
+### Delete confirmation
 
-- **Official-only delete (Codex)**: `y` confirms, `N`/other cancels, `A` enables yes-to-all for subsequent official-only deletions in this process.
-- **Any local delete (AGY / Claude with `--allow-local-delete`)**: **ignores** any prior `A` setting, displays an explicit warning about potential external index references, and requires explicit `y` / `Y` (`A` is ignored).
-- **Claude project `purge`**: runs `claude purge --dry-run` first; only prompts on dry-run success and requires explicit `y` / `Y` (`A` is disabled).
+- `A` applies only to visible official targets with known status. Running sessions are protected. If an idle state becomes unknown, deletion stops. Refresh before retrying.
+- Local targets, unknown states and marks hidden by filters always require explicit `y` or `Y`.
+- Project cleanup checks the Claude preview against the selected directory. Confirmation repeats the preview and checks active sessions. Unverified targets or incomplete session probes stop cleanup.
 
 ## Data sources & environment variables
 
 - **Codex**: connects to the shared app-server Unix WebSocket (`$CODEX_HOME/app-server-control/app-server-control.sock`) first, falls back to a temporary `codex app-server` over JSONL stdio, and finally falls back to scanning `sessions/` and `archived_sessions/`.
-- **AGY**: scans `$AGY_HOME/brain/<id>` (default `~/.gemini/antigravity-cli/brain`), reading `.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl` when truncated).
+- **AGY** merges `conversations/*.pb` with `brain/<id>`. Official cleanup can leave an orphan directory. Non-default roots disable official actions.
 - **Claude Code**: scans `$CLAUDE_HOME/projects/<encoded-proj>/*.jsonl` (default `~/.claude/projects`) for summaries, working directories, and initial user prompts.
 
 | Environment variable | Purpose |
 | --- | --- |
 | `CODEX_HOME` / `CODEX_BIN` | Override Codex data directory (default `~/.codex`) or `codex` executable |
 | `AGY_HOME` / `AGY_BIN` | Override AGY data directory (default `~/.gemini/antigravity-cli`) or `agy` executable |
-| `CLAUDE_HOME` / `CLAUDE_BIN` | Override Claude Code data directory (default `~/.claude`) or `claude` executable |
+| `CLAUDE_HOME` / `CLAUDE_BIN` | Root priority is `CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, then `~/.claude`. Official actions require a match with the CLI configuration root. |
 | `CODU_TIMEOUT` | Timeout in seconds for non-interactive provider operations; default `30` |
 
 ## Output fields
@@ -156,7 +164,10 @@ Delete confirmation rules:
 | --- | --- |
 | `source` / `SOURCE` | Provider identifier: `codex`, `agy`, or `claude` |
 | `state` / `STATE` | Session state (`active`, `archived`, `local`) |
-| `status` / `STATUS` | Runtime status reported by app-server (`unknown` in file fallback) |
+| `status` | Provider status in JSON |
+| `runtime_state` / `STATUS` | TSV column 3 now reports running, idle, archived, orphan or unknown |
+| `delete_mode` / `DELETABLE` | New TSV column 9 reports official, local, blocked_running, needs_local_flag or unavailable |
+| `deletable`, `delete_reason`, `can_resume`, `is_current_dir` | JSON policy, reason, resume capability and launch directory match |
 | `updated` / `UPDATED` | Latest update timestamp (local timezone) |
 | `session_id` / `SESSION_ID` | Session / thread ID |
 | `size_bytes` / `SIZE` | Session disk size; JSON `null` and table `?` when unknown |
@@ -175,7 +186,8 @@ Delete confirmation rules:
 
 ## Known limitations
 
-- Session `SIZE` estimates the session file/directory size and is not an exact prediction of reclaimed disk space.
+- AGY and Claude batch checks reuse results for up to two seconds. External tools cannot atomically check and delete. Avoid resuming a session concurrently with deletion.
+- Session sizes are estimates. Capabilities describe policy and still require an available tool at execution time.
 - Opt-in local deletion for AGY / Claude single sessions removes local files/directories only and may leave external index references behind.
 - SQLite free-page estimates read only the main database header and exclude pending WAL updates.
 

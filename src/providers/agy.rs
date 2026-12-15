@@ -54,10 +54,7 @@ const DATA_DESCRIPTIONS: &[(&str, (&str, &str))] = &[
     ),
     (
         "logs",
-        (
-            "AGY 运行日志目录。",
-            "建议由 AGY 自行管理；当前只读。",
-        ),
+        ("AGY 运行日志目录。", "建议由 AGY 自行管理；当前只读。"),
     ),
     (
         "conversations",
@@ -72,10 +69,7 @@ const DATA_DESCRIPTIONS: &[(&str, (&str, &str))] = &[
     ),
     (
         "knowledge",
-        (
-            "AGY 知识库或记忆条目目录。",
-            "删除会失去已保存的知识条目。",
-        ),
+        ("AGY 知识库或记忆条目目录。", "删除会失去已保存的知识条目。"),
     ),
     (
         "code_tracker",
@@ -249,11 +243,7 @@ fn extract_cwd_from_content(content: &str) -> Option<String> {
     for line in content.lines() {
         if let Some(rest) = extract_after_label(
             line,
-            &[
-                "command working directory:",
-                "working directory:",
-                "cwd:",
-            ],
+            &["command working directory:", "working directory:", "cwd:"],
         ) && let Some(dir) = valid_existing_dir(rest)
         {
             return Some(dir);
@@ -546,6 +536,21 @@ fn parse_agy_list_row(line: &str) -> Option<AgyListRow> {
     })
 }
 
+/// AGY 1.5 prints one summary line before the column names.
+fn agy_summary_count(line: &str) -> Option<usize> {
+    let (count, total) = line
+        .strip_prefix("Saved conversations: ")?
+        .strip_suffix(')')?
+        .split_once(" (total ")?;
+    let (size, unit) = total.split_once(' ')?;
+    if !matches!(unit, "B" | "KB" | "MB" | "GB" | "TB" | "PB")
+        || !size.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0)
+    {
+        return None;
+    }
+    count.parse().ok()
+}
+
 fn parse_agy_list_output(raw_stdout: &str) -> AgyListParse {
     let clean = strip_ansi_escapes(raw_stdout);
     let trimmed = clean.trim();
@@ -562,6 +567,7 @@ fn parse_agy_list_output(raw_stdout: &str) -> AgyListParse {
     }
 
     let mut saw_header = false;
+    let mut expected_count = None;
     let mut unparsed_lines: usize = 0;
     let mut rows: HashMap<String, AgyListRow> = HashMap::new();
     let mut running_ids: HashSet<String> = HashSet::new();
@@ -574,6 +580,10 @@ fn parse_agy_list_output(raw_stdout: &str) -> AgyListParse {
         if !saw_header {
             if is_agy_list_header(line) {
                 saw_header = true;
+            } else if expected_count.is_none()
+                && let Some(count) = agy_summary_count(line.trim())
+            {
+                expected_count = Some(count);
             } else {
                 unparsed_lines += 1;
             }
@@ -613,6 +623,16 @@ fn parse_agy_list_output(raw_stdout: &str) -> AgyListParse {
         };
     }
 
+    if let Some(count) = expected_count
+        && count != rows.len()
+    {
+        return AgyListParse::IncompleteOrFailed {
+            reason: format!("agy 会话汇总为 {count} 条，实际识别 {} 条", rows.len()),
+            running_ids,
+            partial_rows: rows,
+            unparsed_lines,
+        };
+    }
     if rows.is_empty() {
         return AgyListParse::EmptyValid;
     }
@@ -621,7 +641,11 @@ fn parse_agy_list_output(raw_stdout: &str) -> AgyListParse {
 }
 
 fn probe_agy_conversations(bin: &Path, timeout: Duration) -> AgyListParse {
-    let out = match run_noninteractive_command(bin, &["conversations", "list", "--limit", "0"], timeout) {
+    let out = match run_noninteractive_command(
+        bin,
+        &["conversations", "list", "--limit", "0"],
+        timeout,
+    ) {
         Ok(out) => out,
         Err(err) => {
             return AgyListParse::IncompleteOrFailed {
@@ -1020,7 +1044,9 @@ impl AgyProvider {
         // 1. Adaptive live list re-check (fail-closed, TTL = REPROBE_TTL).
         let need_reprobe = match snapshot {
             None => true,
-            Some(LiveListSnapshot::Healthy { fetched_at, .. }) => fetched_at.elapsed() >= REPROBE_TTL,
+            Some(LiveListSnapshot::Healthy { fetched_at, .. }) => {
+                fetched_at.elapsed() >= REPROBE_TTL
+            }
             Some(LiveListSnapshot::Failed(_)) => false,
         };
         if need_reprobe {
@@ -1063,6 +1089,11 @@ impl AgyProvider {
         };
         if live_row.runtime_state == SessionRuntimeState::Running {
             return ActionResult::err("会话正在运行，已中止删除");
+        }
+        if live_row.runtime_state == SessionRuntimeState::Unknown
+            && session.runtime_state != SessionRuntimeState::Unknown
+        {
+            return ActionResult::err("会话状态已变为未知，请刷新后重新确认删除");
         }
         if has_prefix_collision(&session.session_id, all_ids) {
             return ActionResult::err(format!(
@@ -1153,7 +1184,10 @@ impl AgyProvider {
             && let Ok(meta) = fs::symlink_metadata(&brain_conv)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
-            && brain_conv.parent().and_then(|p| ensure_real_dir(p).ok()).as_ref()
+            && brain_conv
+                .parent()
+                .and_then(|p| ensure_real_dir(p).ok())
+                .as_ref()
                 == Some(&expected_brain_parent)
         {
             let (raw_size, complete) = data_size(&brain_conv, &mut HashSet::new());
@@ -1215,37 +1249,37 @@ impl Provider for AgyProvider {
         let convs_dir = self.root.join("conversations");
         let brain_dir = self.root.join("brain");
 
-        let (convs_scan, convs_dir_usable, convs_scan_note) = match scan_conversations_dir(&convs_dir)
-        {
-            Ok(scan) => {
-                let note = if scan.complete {
-                    None
-                } else {
-                    Some("conversations/ 目录扫描不完整，已禁用官方删除".to_string())
-                };
-                (scan, true, note)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (
-                ConversationsScan {
-                    all_stems: HashSet::new(),
-                    valid_sessions: HashMap::new(),
-                    complete: true,
-                },
-                true,
-                None,
-            ),
-            Err(err) => (
-                ConversationsScan {
-                    all_stems: HashSet::new(),
-                    valid_sessions: HashMap::new(),
-                    complete: false,
-                },
-                false,
-                Some(format!(
-                    "无法安全读取 conversations/ 目录（{err}），已禁用官方删除与孤儿判定"
-                )),
-            ),
-        };
+        let (convs_scan, convs_dir_usable, convs_scan_note) =
+            match scan_conversations_dir(&convs_dir) {
+                Ok(scan) => {
+                    let note = if scan.complete {
+                        None
+                    } else {
+                        Some("conversations/ 目录扫描不完整，已禁用官方删除".to_string())
+                    };
+                    (scan, true, note)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (
+                    ConversationsScan {
+                        all_stems: HashSet::new(),
+                        valid_sessions: HashMap::new(),
+                        complete: true,
+                    },
+                    true,
+                    None,
+                ),
+                Err(err) => (
+                    ConversationsScan {
+                        all_stems: HashSet::new(),
+                        valid_sessions: HashMap::new(),
+                        complete: false,
+                    },
+                    false,
+                    Some(format!(
+                        "无法安全读取 conversations/ 目录（{err}），已禁用官方删除与孤儿判定"
+                    )),
+                ),
+            };
 
         let mut brain_map = scan_brain_dir(&brain_dir, progress);
 
@@ -1260,9 +1294,8 @@ impl Provider for AgyProvider {
 
         if !convs_scan.valid_sessions.is_empty() {
             if !self.cli_root_consistent() {
-                fallback_notes.push(
-                    "AGY 数据目录与 agy 默认根目录不一致，已禁用官方列表与删除".to_string(),
-                );
+                fallback_notes
+                    .push("AGY 数据目录与 agy 默认根目录不一致，已禁用官方列表与删除".to_string());
             } else if let Some(ref bin) = self.bin {
                 progress("正在通过 agy 查询会话运行状态".to_string());
                 match probe_agy_conversations(bin, probe_timeout(self.timeout)) {
@@ -1311,7 +1344,8 @@ impl Provider for AgyProvider {
             );
 
             if let Some(target_dir) = dir_ref
-                && (!is_absolute_or_tilde(&cwd) || canonical_directory(Path::new(&cwd)) != target_dir)
+                && (!is_absolute_or_tilde(&cwd)
+                    || canonical_directory(Path::new(&cwd)) != target_dir)
             {
                 continue;
             }
@@ -1376,7 +1410,10 @@ impl Provider for AgyProvider {
             let (pb_size, pb_complete) = data_size(&pb_path, &mut seen);
             let (raw_size, complete) = if let Some(ref b) = brain {
                 let (brain_size, brain_complete) = data_size(&b.dir, &mut seen);
-                (pb_size.saturating_add(brain_size), pb_complete && brain_complete)
+                (
+                    pb_size.saturating_add(brain_size),
+                    pb_complete && brain_complete,
+                )
             } else {
                 (pb_size, pb_complete)
             };
@@ -1417,7 +1454,8 @@ impl Provider for AgyProvider {
 
             let cwd = sanitize_single_line(b.info.cwd.as_deref().unwrap_or_default());
             if let Some(target_dir) = dir_ref
-                && (!is_absolute_or_tilde(&cwd) || canonical_directory(Path::new(&cwd)) != target_dir)
+                && (!is_absolute_or_tilde(&cwd)
+                    || canonical_directory(Path::new(&cwd)) != target_dir)
             {
                 continue;
             }
@@ -1530,8 +1568,7 @@ impl Provider for AgyProvider {
         }
         if !self.cli_root_consistent() {
             return Err(
-                "当前浏览的 AGY 数据目录与 agy 默认根目录不一致，拒绝调用 agy 恢复会话"
-                    .to_string(),
+                "当前浏览的 AGY 数据目录与 agy 默认根目录不一致，拒绝调用 agy 恢复会话".to_string(),
             );
         }
         let Some(ref bin) = self.bin else {
@@ -1602,7 +1639,11 @@ impl Provider for AgyProvider {
                 description,
                 impact,
                 basis,
-                action: if complete { action } else { "只读".to_string() },
+                action: if complete {
+                    action
+                } else {
+                    "只读".to_string()
+                },
                 complete,
                 purge_target: None,
             });
@@ -1648,7 +1689,12 @@ impl Provider for AgyProvider {
         ]
     }
 
-    fn purge_project(&self, _target_path: &str, _dry_run: bool) -> ActionResult {
+    fn purge_project(
+        &self,
+        _project_dir: &Path,
+        _target_path: &str,
+        _dry_run: bool,
+    ) -> ActionResult {
         ActionResult::err("AGY 不支持按项目清理")
     }
 }
@@ -1912,7 +1958,7 @@ mod tests {
         let archive_res = provider_with_bin.toggle_archive(&session);
         assert!(!archive_res.ok);
 
-        let purge_res = provider_with_bin.purge_project("/tmp/proj", true);
+        let purge_res = provider_with_bin.purge_project(Path::new("/tmp"), "/tmp/proj", true);
         assert!(!purge_res.ok);
 
         let provider_no_bin = AgyProvider::with_test_cli_config(
@@ -1952,7 +1998,8 @@ mod tests {
         assert!(sibling_dir.exists());
 
         // Path traversal escaping brain/ must be refused.
-        let traversal_session = make_orphan_session("escape", Some(brain.join("..").join("skills")));
+        let traversal_session =
+            make_orphan_session("escape", Some(brain.join("..").join("skills")));
         let traversal_res = provider.delete_session(&traversal_session, true);
         assert!(!traversal_res.ok);
         assert!(sibling_dir.exists());
@@ -2039,7 +2086,10 @@ mod tests {
 
     #[test]
     fn test_extract_after_label_handles_non_ascii_without_panic() {
-        assert_eq!(extract_after_label("İstanbul", &["working directory:"]), None);
+        assert_eq!(
+            extract_after_label("İstanbul", &["working directory:"]),
+            None
+        );
         assert_eq!(extract_after_label("中文前缀内容", &["cwd:"]), None);
         assert_eq!(
             extract_after_label("  CWD:  /tmp/proj  ", &["cwd:"]),
@@ -2087,7 +2137,8 @@ mod tests {
         // 2. Running .pb + brain/<id> where pb_mtime > transcript_updated.
         let run_pb = convs.join("sess-running.pb");
         fs::write(&run_pb, vec![0x22u8; 4096]).unwrap();
-        let run_pb_mtime = DateTime::<Utc>::from(fs::metadata(&run_pb).unwrap().modified().unwrap());
+        let run_pb_mtime =
+            DateTime::<Utc>::from(fs::metadata(&run_pb).unwrap().modified().unwrap());
         let run_logs = brain
             .join("sess-running")
             .join(".system_generated")
@@ -2195,7 +2246,10 @@ exit 1
         assert!(!orphan.can_resume);
         assert!(!orphan.has_official_delete);
         assert!(orphan.has_local_delete);
-        assert_eq!(orphan.path.as_deref(), Some(brain.join("orphan-only").as_path()));
+        assert_eq!(
+            orphan.path.as_deref(),
+            Some(brain.join("orphan-only").as_path())
+        );
 
         // Directory filter runs AFTER merging .pb with brain/<id> cwd.
         let filtered = provider.discover_sessions(Some(workspace_a.path()), &noop_progress);
@@ -2220,6 +2274,28 @@ exit 1
             no_brain_disc.sessions[0].runtime_state,
             SessionRuntimeState::Idle
         );
+    }
+
+    #[test]
+    fn agy_native_summary_requires_an_intact_list() {
+        let table = "ID                                    SIZE  MODIFIED          STATUS  TITLE\n\
+            12345678-1234-4321-8234-123456789012  0 B   2026-12-14 10:01  idle    (untitled)\n";
+        let summary = "Saved conversations: 1 (total 0 B)\n\n";
+        assert!(matches!(
+            parse_agy_list_output(&format!("{summary}{table}")),
+            AgyListParse::FullValid(_)
+        ));
+        for malformed in [
+            format!("{summary}{summary}{table}"),
+            format!("{summary}{table}bad row\n"),
+            format!("Saved conversations: 2 (total 1.13 GB)\n{table}"),
+            format!("unexpected\n{table}"),
+        ] {
+            assert!(matches!(
+                parse_agy_list_output(&malformed),
+                AgyListParse::IncompleteOrFailed { .. }
+            ));
+        }
     }
 
     #[test]
@@ -2338,7 +2414,11 @@ printf "corrupt-row-without-timestamp\n"
         let id_colliding = "uuid-collide";
         let id_clean = "uuid-clean";
         fs::write(convs.join(format!("{id_colliding}.pb")), b"pb-collide").unwrap();
-        fs::write(convs.join(format!("{id_colliding}.backup.pb")), b"pb-backup").unwrap();
+        fs::write(
+            convs.join(format!("{id_colliding}.backup.pb")),
+            b"pb-backup",
+        )
+        .unwrap();
         let clean_pb = convs.join(format!("{id_clean}.pb"));
         fs::write(&clean_pb, b"pb-clean").unwrap();
 
@@ -2470,10 +2550,7 @@ exit 1
         let sentinel_bin = write_executable_script(
             &bin_dir,
             "sentinel-agy.sh",
-            &format!(
-                "#!/bin/sh\ntouch \"{}\"\nexit 0\n",
-                touched.display()
-            ),
+            &format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", touched.display()),
         );
 
         // `with_config` defaults cli_enabled = false for non-default root (custom AGY_HOME).
@@ -2493,7 +2570,10 @@ exit 1
         assert_eq!(batch_res.len(), 1);
         assert!(!batch_res[0].ok);
         assert!(provider.resume_command(sess).is_err());
-        assert!(!touched.exists(), "agy CLI must never be invoked on mismatched root");
+        assert!(
+            !touched.exists(),
+            "agy CLI must never be invoked on mismatched root"
+        );
     }
 
     #[cfg(unix)]
@@ -2534,7 +2614,11 @@ if [ "$1" = "conversations" ] && [ "$2" = "list" ]; then
         exit 0
     fi
     printf "ID      SIZE  MODIFIED          STATUS    TITLE\n"
-    printf "s-run   10 B  2026-12-14 10:00  running   now running\n"
+    if [ "$mode" = "unknown" ]; then
+        printf "s-run   10 B  2026-12-14 10:00  mystery   unknown now\n"
+    else
+        printf "s-run   10 B  2026-12-14 10:00  running   now running\n"
+    fi
     printf "s-idle  10 B  2026-12-14 10:00  idle      still idle\n"
     exit 0
 fi
@@ -2586,7 +2670,10 @@ exit 1
         assert!(!fail_results[0].ok);
         assert!(!fail_results[1].ok);
         assert_eq!(
-            fs::read_to_string(&list_count_file).unwrap().lines().count(),
+            fs::read_to_string(&list_count_file)
+                .unwrap()
+                .lines()
+                .count(),
             1
         );
         assert!(!clean_log.exists());
@@ -2616,6 +2703,28 @@ exit 1
         assert!(!timeout_results[1].ok);
         assert!(!clean_log.exists());
 
+        fs::write(&mode_file, "unknown").unwrap();
+        assert!(provider.delete_session(&s1, false).detail.contains("未知"));
+        assert!(!clean_log.exists());
+
+        // The cached snapshot allowed s-run. Once expired the provider must ask again.
+        let stale = AgyListRow {
+            session_id: s1.session_id.clone(),
+            status: "idle".into(),
+            runtime_state: SessionRuntimeState::Idle,
+            modified: None,
+            title: None,
+        };
+        let mut snapshot = Some(LiveListSnapshot::Healthy {
+            fetched_at: Instant::now() - REPROBE_TTL,
+            rows: HashMap::from([(s1.session_id.clone(), stale)]),
+            all_ids: HashSet::from([s1.session_id.clone()]),
+        });
+        fs::write(&mode_file, "ok").unwrap();
+        let blocked = provider.delete_official_pb_session(&s1, &mut snapshot);
+        assert!(!blocked.ok && blocked.detail.contains("运行"));
+        assert!(!clean_log.exists());
+
         // 3. Live re-check returning `running` aborts s-run while s-idle succeeds, caching snapshot within REPROBE_TTL.
         fs::write(&list_count_file, "").unwrap();
         fs::write(&mode_file, "ok").unwrap();
@@ -2623,9 +2732,16 @@ exit 1
         assert_eq!(ok_results.len(), 2);
         assert!(!ok_results[0].ok);
         assert!(ok_results[0].detail.contains("运行"));
-        assert!(ok_results[1].ok, "expected s-idle delete ok, got: {}", ok_results[1].detail);
+        assert!(
+            ok_results[1].ok,
+            "expected s-idle delete ok, got: {}",
+            ok_results[1].detail
+        );
         assert_eq!(
-            fs::read_to_string(&list_count_file).unwrap().lines().count(),
+            fs::read_to_string(&list_count_file)
+                .unwrap()
+                .lines()
+                .count(),
             1
         );
         assert_eq!(fs::read_to_string(&clean_log).unwrap().trim(), "s-idle");
@@ -2870,7 +2986,10 @@ exit 1
         let provider4 = AgyProvider::with_config(root4.path().to_path_buf(), None);
         let orphan4 = make_orphan_session("orphan-conv-sym", Some(brain4_target.clone()));
         let conv_sym_del = provider4.delete_session(&orphan4, true);
-        assert!(!conv_sym_del.ok, "symlinked conversations/ must refuse orphan delete");
+        assert!(
+            !conv_sym_del.ok,
+            "symlinked conversations/ must refuse orphan delete"
+        );
         assert!(brain4_target.exists());
 
         let root5 = TempDir::new().unwrap();
@@ -2880,7 +2999,10 @@ exit 1
         let provider5 = AgyProvider::with_config(root5.path().to_path_buf(), None);
         let orphan5 = make_orphan_session("orphan-conv-file", Some(brain5_target.clone()));
         let conv_file_del = provider5.delete_session(&orphan5, true);
-        assert!(!conv_file_del.ok, "non-dir conversations must refuse orphan delete");
+        assert!(
+            !conv_file_del.ok,
+            "non-dir conversations must refuse orphan delete"
+        );
         assert!(brain5_target.exists());
     }
 
@@ -2933,7 +3055,9 @@ printf "\n"
             AgyListParse::IncompleteOrFailed { reason, .. } => {
                 assert!(reason.contains("未完整结束"), "reason={reason}");
             }
-            other => panic!("expected IncompleteOrFailed on incomplete empty output, got {other:?}"),
+            other => {
+                panic!("expected IncompleteOrFailed on incomplete empty output, got {other:?}")
+            }
         }
     }
 }

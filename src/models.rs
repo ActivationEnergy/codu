@@ -1,6 +1,4 @@
-use crate::fs_util::{
-    canonical_directory, is_absolute_or_tilde, is_safe_session_id, shorten_home,
-};
+use crate::fs_util::{canonical_directory, is_absolute_or_tilde, is_safe_session_id, shorten_home};
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use serde::Serialize;
@@ -415,16 +413,16 @@ pub fn annotate_current_dir(sessions: &mut [Session], launch_cwd: Option<&Path>)
     let target_canon = canonical_directory(target);
     let mut cache: HashMap<String, bool> = HashMap::new();
     for session in sessions {
-        let trimmed_cwd = session.cwd.trim();
-        if trimmed_cwd.is_empty() || !is_absolute_or_tilde(trimmed_cwd) {
+        let raw_cwd = session.cwd.as_str();
+        if raw_cwd.is_empty() || !is_absolute_or_tilde(raw_cwd) {
             session.is_current_dir = false;
             continue;
         }
-        let is_cur = if let Some(&matched) = cache.get(trimmed_cwd) {
+        let is_cur = if let Some(&matched) = cache.get(raw_cwd) {
             matched
         } else {
-            let matched = canonical_directory(Path::new(trimmed_cwd)) == target_canon;
-            cache.insert(trimmed_cwd.to_string(), matched);
+            let matched = canonical_directory(Path::new(raw_cwd)) == target_canon;
+            cache.insert(raw_cwd.to_string(), matched);
             matched
         };
         session.is_current_dir = is_cur;
@@ -516,10 +514,7 @@ fn matches_query_term(session: &Session, term: &str, allow_local_delete: bool) -
                 return contains_ci(&session.state, &needle);
             }
             "del" => {
-                return matches_del_query(
-                    evaluate_delete_mode(session, allow_local_delete),
-                    rest,
-                );
+                return matches_del_query(evaluate_delete_mode(session, allow_local_delete), rest);
             }
             "cwd" => {
                 if rest.is_empty() {
@@ -608,7 +603,10 @@ pub fn filter_and_sort_sessions(
         )
         .then_with(|| b.updated.cmp(&a.updated)),
         SortKey::Updated => order_dir(a.updated.cmp(&b.updated), descending),
-        SortKey::Title => order_dir(a.title.to_lowercase().cmp(&b.title.to_lowercase()), descending),
+        SortKey::Title => order_dir(
+            a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            descending,
+        ),
         SortKey::Cwd => order_dir(a.cwd.to_lowercase().cmp(&b.cwd.to_lowercase()), descending),
         SortKey::Source => order_dir(a.source.as_str().cmp(b.source.as_str()), descending),
         SortKey::Size => unreachable!("handled above"),
@@ -677,9 +675,30 @@ mod tests {
     #[test]
     fn test_filter_and_sort_sessions_unknown_size_last() {
         let sessions = vec![
-            make_session(ProviderKind::Codex, "c1", None, 100, "Unknown size", "/repo/a"),
-            make_session(ProviderKind::Agy, "a1", Some(100), 200, "Small agy", "/repo/b"),
-            make_session(ProviderKind::Claude, "cl1", Some(500), 300, "Large claude", "/repo/c"),
+            make_session(
+                ProviderKind::Codex,
+                "c1",
+                None,
+                100,
+                "Unknown size",
+                "/repo/a",
+            ),
+            make_session(
+                ProviderKind::Agy,
+                "a1",
+                Some(100),
+                200,
+                "Small agy",
+                "/repo/b",
+            ),
+            make_session(
+                ProviderKind::Claude,
+                "cl1",
+                Some(500),
+                300,
+                "Large claude",
+                "/repo/c",
+            ),
         ];
 
         let desc = filter_and_sort_sessions(
@@ -841,7 +860,14 @@ mod tests {
         let mut s_empty_cwd = make_session(ProviderKind::Agy, "s-empty", None, 200, "empty", "");
         s_empty_cwd.has_local_delete = true;
         s_empty_cwd.path = Some(PathBuf::from("/tmp/x"));
-        let s_other = make_session(ProviderKind::Claude, "s-other", None, 300, "other", "/elsewhere");
+        let s_other = make_session(
+            ProviderKind::Claude,
+            "s-other",
+            None,
+            300,
+            "other",
+            "/elsewhere",
+        );
 
         let mut sessions = vec![s_match, s_empty_cwd, s_other];
         annotate_current_dir(&mut sessions, Some(&sub));
@@ -963,7 +989,10 @@ mod tests {
             false,
         );
         let ids_desc: Vec<&str> = smart_desc.iter().map(|s| s.session_id.as_str()).collect();
-        assert_eq!(ids_desc, vec!["cur-new", "cur-old", "other-new", "other-old"]);
+        assert_eq!(
+            ids_desc,
+            vec!["cur-new", "cur-old", "other-new", "other-old"]
+        );
 
         let smart_asc = filter_and_sort_sessions(
             &sessions,
@@ -975,7 +1004,10 @@ mod tests {
             false,
         );
         let ids_asc: Vec<&str> = smart_asc.iter().map(|s| s.session_id.as_str()).collect();
-        assert_eq!(ids_asc, vec!["cur-old", "cur-new", "other-old", "other-new"]);
+        assert_eq!(
+            ids_asc,
+            vec!["cur-old", "cur-new", "other-old", "other-new"]
+        );
 
         // Fallback when no current-dir session exists
         let mut no_cur = sessions.clone();
@@ -1047,29 +1079,51 @@ mod tests {
 
     #[test]
     fn test_multi_term_and_prefix_search() {
-        let mut codex_idle =
-            make_session(ProviderKind::Codex, "cx-1", None, 300, "Fix bug https://example.com", "/repo/codu");
+        let mut codex_idle = make_session(
+            ProviderKind::Codex,
+            "cx-1",
+            None,
+            300,
+            "Fix bug https://example.com",
+            "/repo/codu",
+        );
         codex_idle.state = "active".to_string();
         codex_idle.status = "idle".to_string();
         codex_idle.runtime_state = SessionRuntimeState::Idle;
         codex_idle.has_official_delete = true;
         codex_idle.is_current_dir = true;
 
-        let mut agy_unavail =
-            make_session(ProviderKind::Agy, "ag-1", None, 200, "Design docs", "/tmp/other");
+        let mut agy_unavail = make_session(
+            ProviderKind::Agy,
+            "ag-1",
+            None,
+            200,
+            "Design docs",
+            "/tmp/other",
+        );
         agy_unavail.state = "local".to_string();
         agy_unavail.status = "unknown".to_string();
         agy_unavail.runtime_state = SessionRuntimeState::Unknown;
 
-        let mut claude_local =
-            make_session(ProviderKind::Claude, "cl-1", None, 100, "Refactor parser", "/repo/other");
+        let mut claude_local = make_session(
+            ProviderKind::Claude,
+            "cl-1",
+            None,
+            100,
+            "Refactor parser",
+            "/repo/other",
+        );
         claude_local.state = "local".to_string();
         claude_local.status = "idle".to_string();
         claude_local.runtime_state = SessionRuntimeState::Idle;
         claude_local.has_local_delete = true;
         claude_local.path = Some(PathBuf::from("/tmp/cl-1.jsonl"));
 
-        let sessions = vec![codex_idle.clone(), agy_unavail.clone(), claude_local.clone()];
+        let sessions = vec![
+            codex_idle.clone(),
+            agy_unavail.clone(),
+            claude_local.clone(),
+        ];
 
         // Multi-term AND + src:agy
         let agy_docs = filter_and_sort_sessions(
@@ -1152,7 +1206,11 @@ mod tests {
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             let mut home_session = agy_unavail.clone();
             home_session.session_id = "home-1".to_string();
-            home_session.cwd = PathBuf::from(home).join("work").join("app").to_string_lossy().into_owned();
+            home_session.cwd = PathBuf::from(home)
+                .join("work")
+                .join("app")
+                .to_string_lossy()
+                .into_owned();
             let res = filter_and_sort_sessions(
                 &[home_session, codex_idle.clone()],
                 None,
@@ -1201,7 +1259,10 @@ mod tests {
             true,
             true,
         );
-        let del_full_ids: Vec<&str> = del_full_label.iter().map(|s| s.session_id.as_str()).collect();
+        let del_full_ids: Vec<&str> = del_full_label
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
         assert_eq!(del_full_ids, vec!["cx-1", "cl-1"]);
     }
 
@@ -1228,8 +1289,14 @@ mod tests {
             ),
         ];
         annotate_current_dir(&mut sessions, Some(dir.path()));
-        assert!(!sessions[0].is_current_dir, "relative `.` must never match launch_cwd");
-        assert!(!sessions[1].is_current_dir, "relative path must never match launch_cwd");
+        assert!(
+            !sessions[0].is_current_dir,
+            "relative `.` must never match launch_cwd"
+        );
+        assert!(
+            !sessions[1].is_current_dir,
+            "relative path must never match launch_cwd"
+        );
         assert!(sessions[2].is_current_dir);
     }
 }

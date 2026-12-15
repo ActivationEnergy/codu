@@ -79,7 +79,7 @@ pub trait Provider: Send + Sync {
     fn data_advice(&self, entries: &[DataEntry]) -> Vec<String>;
 
     /// Execute or preview (`dry_run`) project-level cleanup when supported.
-    fn purge_project(&self, target_path: &str, dry_run: bool) -> ActionResult;
+    fn purge_project(&self, project_dir: &Path, target_path: &str, dry_run: bool) -> ActionResult;
 }
 
 /// Cap initial status probe subprocess calls at 5 seconds.
@@ -304,11 +304,7 @@ where
 /// Deduplicate CLI `--source` flags while preserving order, defaulting to all providers when empty.
 pub fn deduplicate_sources(sources: &[ProviderKind]) -> Vec<ProviderKind> {
     if sources.is_empty() {
-        return vec![
-            ProviderKind::Codex,
-            ProviderKind::Agy,
-            ProviderKind::Claude,
-        ];
+        return vec![ProviderKind::Codex, ProviderKind::Agy, ProviderKind::Claude];
     }
 
     let mut out = Vec::with_capacity(sources.len());
@@ -393,10 +389,22 @@ mod tests {
     #[test]
     fn test_timeout_helpers_and_reprobe_ttl() {
         assert_eq!(REPROBE_TTL, Duration::from_secs(2));
-        assert_eq!(probe_timeout(Duration::from_secs(30)), Duration::from_secs(5));
-        assert_eq!(probe_timeout(Duration::from_secs(2)), Duration::from_secs(2));
-        assert_eq!(reprobe_timeout(Duration::from_secs(30)), Duration::from_secs(3));
-        assert_eq!(reprobe_timeout(Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(
+            probe_timeout(Duration::from_secs(30)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            probe_timeout(Duration::from_secs(2)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            reprobe_timeout(Duration::from_secs(30)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            reprobe_timeout(Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
     }
 
     #[cfg(unix)]
@@ -571,19 +579,33 @@ fi
     fn test_resolve_home_root_normalizes_relative_path() {
         let resolved = resolve_home_root_from(Some(OsStr::new("./agy")), &[".gemini"]);
         assert!(resolved.is_absolute());
-        assert!(!resolved.components().any(|c| matches!(c, std::path::Component::CurDir)));
+        assert!(
+            !resolved
+                .components()
+                .any(|c| matches!(c, std::path::Component::CurDir))
+        );
         assert!(resolved.ends_with("agy"));
     }
 
     #[test]
     fn test_resolve_binary_absolutizes_relative_paths_with_separators() {
         let rel_dot = resolve_binary_from(Some(OsStr::new("./bin/fake-codex")), "codex").unwrap();
-        assert!(rel_dot.is_absolute(), "expected absolute path, got {rel_dot:?}");
+        assert!(
+            rel_dot.is_absolute(),
+            "expected absolute path, got {rel_dot:?}"
+        );
         assert!(rel_dot.ends_with("bin/fake-codex"));
-        assert!(!rel_dot.components().any(|c| matches!(c, std::path::Component::CurDir)));
+        assert!(
+            !rel_dot
+                .components()
+                .any(|c| matches!(c, std::path::Component::CurDir))
+        );
 
         let rel_dir = resolve_binary_from(Some(OsStr::new("tools/fake-agy")), "agy").unwrap();
-        assert!(rel_dir.is_absolute(), "expected absolute path, got {rel_dir:?}");
+        assert!(
+            rel_dir.is_absolute(),
+            "expected absolute path, got {rel_dir:?}"
+        );
         assert!(rel_dir.ends_with("tools/fake-agy"));
 
         // Bare command name without separator stays unexpanded so Command::new searches PATH.

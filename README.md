@@ -12,11 +12,11 @@
 ## 功能
 
 - **单二进制 Rust + `ratatui` 终端界面**：支持方向键与 `j` / `k` 导航，跨 macOS / Linux / Windows 终端
-- **多工具并行发现**：启动时通过多线程并行扫描 Codex、AGY 和 Claude Code 会话，按最近更新时间倒序汇总
-- **来源筛选与排序**：会话表内置 `SRC` 列，按 `s` 循环切换来源（全部 / Codex / AGY / Claude），按 `1`–`6` 按状态、大小、更新时间、名称、工作目录或来源排序
+- **智能排序**。并行扫描三端，当前目录的会话置顶，组内按更新时间倒序。无匹配时全局按时间倒序。
+- **快速定位**。按 `s` 切换来源，`f` 切换筛选，`/` 输入多个关键词。按 `Enter` 预览，详情内的 `r` 和 `d` 只操作当前会话。
 - **多根目录数据视图**：`Tab` 在会话与数据视图间切换；启用多个工具时，数据视图顶层列出各工具数据根目录（`$CODEX_HOME`、`$AGY_HOME`、`$CLAUDE_HOME`），`Enter` 进入逐层浏览，`h`/`←` 返回上级
 - **Claude Code 项目级清理（`purge`）**：在 Claude 数据视图进入 `projects/` 后，对具体项目按 `d` 先执行 `claude purge --dry-run` 预览，确认后执行 `claude purge --yes` 并同步移除内存中的对应会话
-- **安全分层的删除模型**：Codex 默认使用官方接口删除；AGY / Claude Code 单会话本地删除默认禁用，需显式传入 `--allow-local-delete`，并在顶部显示 `[允许本地删除]` 徽标
+- **删除方式**。列表中 `STATUS` 显示运行状态，`DEL` 显示删除条件。Codex 和 AGY 主记录使用官方接口，Claude 单会话文件及 AGY 孤儿目录需要显式本地授权。
 - **会话恢复与导出**：按 `r` 直接恢复选中会话；支持 `--plain`（TSV）与 `--json` 非交互输出
 
 ## 要求
@@ -64,7 +64,10 @@ codu --source codex --source claude
 # 仅浏览工作目录完全匹配的会话
 codu /path/to/project
 
-# 允许对无官方单会话删除命令的工具（agy / claude）执行受限本地删除
+# 多个条件需同时匹配。cwd:. 代表当前目录
+codu --json -q "src:agy status:idle cwd:."
+
+# 允许本地清理 Claude 单会话文件和 AGY 孤儿目录
 codu --allow-local-delete
 
 # 制表符分隔输出 / JSON 输出
@@ -84,7 +87,8 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | --- | --- |
 | `DIRECTORY` | 可选。仅列出工作目录完全匹配的会话 |
 | `--source <SOURCE>` | 筛选来源（`codex` \| `agy` \| `claude`，可重复；默认全部） |
-| `--allow-local-delete` | 允许对无官方删除命令的工具执行受限本地文件/目录删除 |
+| `-q`, `--query` | 空格分隔的条件同时生效，支持 `src:`、`status:`、`state:`、`cwd:`、`del:` |
+| `--allow-local-delete` | 授权本地删除 Claude 单会话文件和 AGY 孤儿目录 |
 | `--plain` | 输出制表符分隔列表，不进入全屏界面 |
 | `--json` | 输出完整 JSON（包含 `source`、`size_bytes`、`path`） |
 | `--verbose` | 在 stderr 输出各 Provider 的回退或告警信息 |
@@ -101,7 +105,9 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | `PgUp` / `PgDn`, `g` / `G` | 翻页 / 首尾跳转 |
 | `Tab` | 切换会话与数据视图（分别保留排序、搜索与位置） |
 | `s` | 会话视图循环切换来源筛选（全部 → 各启用工具 → 全部） |
-| `/` | 搜索当前视图，输入后 `Enter` 确认 |
+| `f` | 切换全部、当前目录、可删、运行中 |
+| `Ctrl+R` | 刷新会话或当前数据目录，恢复会话返回时自动刷新该来源 |
+| `/` | 搜索当前视图，按 `Enter` 确认 |
 | `Esc` | 关闭详情；取消搜索或清空当前筛选 |
 | `Space` | 会话视图标记 / 取消标记会话（供批量 `a` / `d` 操作） |
 | `Enter` / `l` / `→` | 打开会话详情，或在数据视图进入目录 / 查看文件说明 |
@@ -113,12 +119,14 @@ Usage: codu [OPTIONS] [DIRECTORY]
 
 | 按键 | 会话视图排序列 | 数据视图排序列 |
 | --- | --- | --- |
-| `1` | `STATE` | `NAME` |
-| `2` | `SIZE` | `SIZE` |
-| `3` | `UPDATED` | `UPDATED` |
-| `4` | `NAME / INTRO` | `ACTION` / `STATUS` |
-| `5` | `CWD` | — |
-| `6` | `SRC` | — |
+| `0` | Smart | — |
+| `1` | `STATUS` | `NAME` |
+| `2` | `DEL` | `SIZE` |
+| `3` | `SIZE` | `UPDATED` |
+| `4` | `UPDATED` | `ACTION` / `STATUS` |
+| `5` | `NAME / INTRO` | — |
+| `6` | `CWD` | — |
+| `7` | `SRC` | — |
 | `<` / `>`（`,` / `.`） | 切换上一列 / 下一列 | 切换上一列 / 下一列 |
 | `o` | 切换正序 `↑` / 倒序 `↓` | 切换正序 `↑` / 倒序 `↓` |
 
@@ -131,23 +139,23 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | `r` | 会话 | 暂挂 TUI 并恢复当前会话（工作目录不存在时自动回退为无 cwd 启动） |
 | `d` | 数据 | `action=会话` 跳转对应工具的会话视图（按大小倒序）；Claude `projects/<proj>` 执行 `purge` 预览与清理 |
 
-删除确认规则：
+### 删除确认
 
-- **纯官方删除（Codex）**：支持 `y` 确认、`N`/其他键取消、`A`（本次运行后续纯官方删除自动确认）。
-- **含本地删除（AGY / Claude，`--allow-local-delete`）**：始终忽略此前的 `A`，强制弹窗警示“含本地文件/目录删除，可能遗留外部索引引用”，仅接受 `y` / `Y` 确认，按 `A` 无效。
-- **Claude 项目 `purge`**：先执行 `claude purge --dry-run`，仅在成功时弹窗展示预览并要求显式 `y` / `Y` 确认（不支持 `A`）。
+- 仅限可见、状态已知的官方删除支持 `A` 自动确认。运行中禁止删除。复核时由空闲变为未知会中止操作，请刷新后重新确认。
+- 含本地、运行状态未知或筛选隐藏的目标时，每次都要按 `y` 或 `Y` 确认。
+- Claude 项目清理会校验预览对应的项目目录，确认时再次预览并检查活跃会话。无法验证目录或活跃列表时中止。
 
 ## 数据来源与环境变量
 
 - **Codex**：优先连接共享 app-server Unix WebSocket（`$CODEX_HOME/app-server-control/app-server-control.sock`），失败时启动临时 `codex app-server`（JSONL stdio），仍不可用时回退扫描 `sessions/` 与 `archived_sessions/`。
-- **AGY**：扫描 `$AGY_HOME/brain/<id>`（默认 `~/.gemini/antigravity-cli/brain`），解析 `.system_generated/logs/transcript.jsonl`（必要时回退 `transcript_full.jsonl`）。
+- **AGY** 合并 `conversations/*.pb` 与 `brain/<id>`。官方清理会保留残余的 `brain/` 目录。非默认根目录禁用官方操作。
 - **Claude Code**：扫描 `$CLAUDE_HOME/projects/<encoded-proj>/*.jsonl`（默认 `~/.claude/projects`），读取摘要、工作目录与首条用户消息。
 
 | 环境变量 | 用途 |
 | --- | --- |
 | `CODEX_HOME` / `CODEX_BIN` | 覆盖 Codex 数据目录（默认 `~/.codex`）或 `codex` 可执行文件 |
 | `AGY_HOME` / `AGY_BIN` | 覆盖 AGY 数据目录（默认 `~/.gemini/antigravity-cli`）或 `agy` 可执行文件 |
-| `CLAUDE_HOME` / `CLAUDE_BIN` | 覆盖 Claude Code 数据目录（默认 `~/.claude`）或 `claude` 可执行文件 |
+| `CLAUDE_HOME` / `CLAUDE_BIN` | 浏览根目录依次取 `CLAUDE_HOME`、`CLAUDE_CONFIG_DIR`、`~/.claude`。与 CLI 实际配置目录不一致时禁用官方操作。 |
 | `CODU_TIMEOUT` | 非交互子进程与 app-server 操作超时秒数；默认 `30` |
 
 ## 输出字段
@@ -156,7 +164,10 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | --- | --- |
 | `source` / `SOURCE` | 来源工具：`codex`、`agy` 或 `claude` |
 | `state` / `STATE` | 会话状态（如 `active`、`archived`、`local`） |
-| `status` / `STATUS` | 运行状态（app-server 上报，文件回退时为 `unknown`） |
+| `status` | 来源状态，仅 JSON |
+| `runtime_state` / `STATUS` | TSV 第 3 列已改为规范状态，包含 running、idle、archived、orphan、unknown |
+| `delete_mode` / `DELETABLE` | TSV 新增第 9 列，表示官方、本地、运行中禁删、需授权或不可用 |
+| `deletable`、`delete_reason`、`can_resume`、`is_current_dir` | JSON 中的策略判断、原因、恢复能力及当前目录标记 |
 | `updated` / `UPDATED` | 最近更新时间（本地时区） |
 | `session_id` / `SESSION_ID` | 会话 / 线程 ID |
 | `size_bytes` / `SIZE` | 会话磁盘大小；未知时 JSON 为 `null`，表格为 `?` |
@@ -175,7 +186,8 @@ Usage: codu [OPTIONS] [DIRECTORY]
 
 ## 已知限制
 
-- 会话 `SIZE` 为单会话文件/目录估算值，不等同于删除后释放的精确磁盘空间。
+- AGY 与 Claude 批量删除的复核结果最多复用 2 秒。外部 CLI 不保证检查和删除原子执行。请勿在清理过程中并发恢复同一会话。
+- 会话大小为估算值。可删性和恢复能力描述策略，执行仍依赖工具可用。
 - 本地删除（AGY / Claude 单会话）仅删除磁盘文件或目录，可能遗留工具外部索引引用。
 - SQLite 空闲页估算基于只读主文件头，不含尚未 checkpoint 的 WAL 内容。
 

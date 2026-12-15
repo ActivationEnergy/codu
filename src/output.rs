@@ -39,10 +39,8 @@ pub fn write_tsv<W: Write>(
             .format("%Y-%m-%d %H:%M")
             .to_string();
         let assessment = evaluate_delete_policy(session, allow_local_delete);
-        let clean_title = truncate_chars(
-            &sanitize_single_line(&session.title),
-            TSV_TITLE_MAX_CHARS,
-        );
+        let clean_title =
+            truncate_chars(&sanitize_single_line(&session.title), TSV_TITLE_MAX_CHARS);
         writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -466,13 +464,27 @@ mod tests {
         let mut buf = Vec::new();
         write_tsv(&mut buf, &[malicious], false).unwrap();
         let text = String::from_utf8(buf).unwrap();
-        assert!(!text.contains('\x1b'), "ESC leaked into TSV output: {text:?}");
-        assert!(!text.contains('\x07'), "BEL leaked into TSV output: {text:?}");
+        assert!(
+            !text.contains('\x1b'),
+            "ESC leaked into TSV output: {text:?}"
+        );
+        assert!(
+            !text.contains('\x07'),
+            "BEL leaked into TSV output: {text:?}"
+        );
 
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "newlines must not forge extra TSV rows: {text:?}");
+        assert_eq!(
+            lines.len(),
+            2,
+            "newlines must not forge extra TSV rows: {text:?}"
+        );
         let cols: Vec<&str> = lines[1].split('\t').collect();
-        assert_eq!(cols.len(), 9, "tabs must not forge extra TSV columns: {cols:?}");
+        assert_eq!(
+            cols.len(),
+            9,
+            "tabs must not forge extra TSV columns: {cols:?}"
+        );
         assert_eq!(cols[1], "active  spoof");
         assert_eq!(cols[4], "id forged col");
         assert_eq!(cols[6], "red col line2end");

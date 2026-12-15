@@ -68,22 +68,58 @@ const DATA_DESCRIPTIONS: &[(&str, (&str, &str))] = &[
     ),
     ("AGENTS.md", ("用户级 Agent 指令。", "删除会失去个人指令。")),
     ("auth.json", ("文件式登录凭据。", "删除可能需要重新登录。")),
-    ("config.toml", ("用户级 Codex 配置。", "删除会失去个人设置。")),
-    ("history.jsonl", ("本地命令或提示历史记录。", "删除会失去历史记录。")),
-    ("session_index.jsonl", ("会话名称等索引。", "应由 Codex 管理。")),
-    ("sessions", ("未归档的会话记录。", "请在会话视图通过 Codex 删除。")),
-    ("archived_sessions", ("已归档的会话记录。", "请在会话视图通过 Codex 删除。")),
-    ("cache", ("Codex 的本地缓存目录。", "各子目录的清理契约尚未确认。")),
+    (
+        "config.toml",
+        ("用户级 Codex 配置。", "删除会失去个人设置。"),
+    ),
+    (
+        "history.jsonl",
+        ("本地命令或提示历史记录。", "删除会失去历史记录。"),
+    ),
+    (
+        "session_index.jsonl",
+        ("会话名称等索引。", "应由 Codex 管理。"),
+    ),
+    (
+        "sessions",
+        ("未归档的会话记录。", "请在会话视图通过 Codex 删除。"),
+    ),
+    (
+        "archived_sessions",
+        ("已归档的会话记录。", "请在会话视图通过 Codex 删除。"),
+    ),
+    (
+        "cache",
+        ("Codex 的本地缓存目录。", "各子目录的清理契约尚未确认。"),
+    ),
     ("plugins", ("插件安装及其缓存。", "删除可能使插件不可用。")),
     ("skills", ("用户安装或创建的技能。", "删除会失去技能。")),
     ("rules", ("用户级规则。", "删除会失去规则。")),
     ("memories", ("Codex 保存的记忆内容。", "删除会失去记忆。")),
-    ("automations", ("本地自动化配置与状态。", "删除可能使自动化失效。")),
-    ("attachments", ("会话或工具关联的附件。", "删除可能影响已有会话。")),
-    ("generated_images", ("生成的图片文件。", "删除会失去这些图片。")),
-    ("computer-use", ("计算机操作功能的数据和组件。", "删除可能影响该功能。")),
-    ("shell_snapshots", ("会话使用的 shell 环境快照。", "删除可能影响恢复会话。")),
-    ("sqlite", ("Codex 的本地数据库目录。", "数据库文件不能逐个删除。")),
+    (
+        "automations",
+        ("本地自动化配置与状态。", "删除可能使自动化失效。"),
+    ),
+    (
+        "attachments",
+        ("会话或工具关联的附件。", "删除可能影响已有会话。"),
+    ),
+    (
+        "generated_images",
+        ("生成的图片文件。", "删除会失去这些图片。"),
+    ),
+    (
+        "computer-use",
+        ("计算机操作功能的数据和组件。", "删除可能影响该功能。"),
+    ),
+    (
+        "shell_snapshots",
+        ("会话使用的 shell 环境快照。", "删除可能影响恢复会话。"),
+    ),
+    (
+        "sqlite",
+        ("Codex 的本地数据库目录。", "数据库文件不能逐个删除。"),
+    ),
 ];
 
 // Recognized names help explain cache contents, but do not establish a safe
@@ -170,7 +206,10 @@ impl AppServerError {
 
     fn is_method_not_found(&self) -> bool {
         self.rpc_code == Some(-32601)
-            || self.message.to_ascii_lowercase().contains("method not found")
+            || self
+                .message
+                .to_ascii_lowercase()
+                .contains("method not found")
     }
 }
 
@@ -228,7 +267,8 @@ impl AppServerClient {
             }
         })?;
 
-        let remaining = Self::remaining_until(handshake_deadline, "shared service handshake timed out")?;
+        let remaining =
+            Self::remaining_until(handshake_deadline, "shared service handshake timed out")?;
         let _ = stream.set_read_timeout(Some(remaining));
         let _ = stream.set_write_timeout(Some(remaining));
 
@@ -258,7 +298,11 @@ impl AppServerClient {
     }
 
     /// Spawn a temporary `codex app-server` child process over stdio and perform the JSON-RPC handshake.
-    fn connect_stdio(bin: &Path, codex_home: &Path, timeout: Duration) -> Result<Self, AppServerError> {
+    fn connect_stdio(
+        bin: &Path,
+        codex_home: &Path,
+        timeout: Duration,
+    ) -> Result<Self, AppServerError> {
         let mut child = Command::new(bin)
             .arg("app-server")
             .env("CODEX_HOME", codex_home)
@@ -378,7 +422,11 @@ impl AppServerClient {
         Ok(())
     }
 
-    fn send(&mut self, message: &Value, write_timeout: Option<Duration>) -> Result<(), AppServerError> {
+    fn send(
+        &mut self,
+        message: &Value,
+        write_timeout: Option<Duration>,
+    ) -> Result<(), AppServerError> {
         let payload = serde_json::to_string(message)
             .map_err(|err| AppServerError::new(format!("JSON serialize: {err}")))?;
 
@@ -410,7 +458,10 @@ impl AppServerClient {
         params: Value,
         write_timeout: Option<Duration>,
     ) -> Result<(), AppServerError> {
-        self.send(&json!({ "method": method, "params": params }), write_timeout)
+        self.send(
+            &json!({ "method": method, "params": params }),
+            write_timeout,
+        )
     }
 
     fn request(
@@ -450,7 +501,9 @@ impl AppServerClient {
                     match ws.read() {
                         Ok(Message::Text(text)) => {
                             if text.is_empty() {
-                                return Err(AppServerError::new(format!("{method}: WebSocket closed")));
+                                return Err(AppServerError::new(format!(
+                                    "{method}: WebSocket closed"
+                                )));
                             }
                             text.to_string()
                         }
@@ -748,9 +801,7 @@ fn list_app_server_pages(
 
         let result = client.request("thread/list", Value::Object(params), None)?;
         let Some(Value::Array(data)) = result.get("data") else {
-            return Err(AppServerError::new(
-                "thread/list: response is missing data",
-            ));
+            return Err(AppServerError::new("thread/list: response is missing data"));
         };
 
         for value in data {
@@ -797,10 +848,7 @@ fn extract_message_text(payload: &Map<String, Value>, allow_output_text: bool) -
         return String::new();
     };
     let Some(content) = content_val.as_array() else {
-        return content_val
-            .as_str()
-            .map(normalize_text)
-            .unwrap_or_default();
+        return content_val.as_str().map(normalize_text).unwrap_or_default();
     };
     let mut parts = Vec::new();
     for part in content {
@@ -863,7 +911,11 @@ fn parse_codex_preview_line(raw: &[u8]) -> Option<PreviewMessage> {
     }
 }
 
-type ParsedSessionJsonl = (Option<Map<String, Value>>, Option<String>, Option<DateTime<Utc>>);
+type ParsedSessionJsonl = (
+    Option<Map<String, Value>>,
+    Option<String>,
+    Option<DateTime<Utc>>,
+);
 
 fn read_session_jsonl(path: &Path) -> ParsedSessionJsonl {
     let mut meta: Option<Map<String, Value>> = None;
@@ -1184,13 +1236,12 @@ impl CodexProvider {
                     continue;
                 };
                 let cwd = sanitize_single_line(
-                    meta.get("cwd")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
+                    meta.get("cwd").and_then(Value::as_str).unwrap_or_default(),
                 );
 
                 if let Some(target_dir) = directory
-                    && (!is_absolute_or_tilde(&cwd) || canonical_directory(Path::new(&cwd)) != target_dir)
+                    && (!is_absolute_or_tilde(&cwd)
+                        || canonical_directory(Path::new(&cwd)) != target_dir)
                 {
                     continue;
                 }
@@ -1249,12 +1300,8 @@ impl CodexProvider {
             return ActionResult::err("找不到 codex 命令");
         };
         let env_overrides = [("CODEX_HOME", self.root.as_os_str())];
-        let out = match run_noninteractive_command_with_env(
-            bin,
-            args,
-            &env_overrides,
-            self.timeout,
-        ) {
+        let out = match run_noninteractive_command_with_env(bin, args, &env_overrides, self.timeout)
+        {
             Ok(out) => out,
             Err(err) => return ActionResult::err(normalize_text(&strip_ansi_escapes(&err))),
         };
@@ -1325,6 +1372,7 @@ impl CodexProvider {
         &self,
         client: &mut AppServerClient,
         session_id: &str,
+        require_idle: bool,
         abort_msg: &str,
     ) -> Result<(), String> {
         let read_params = json!({
@@ -1337,18 +1385,24 @@ impl CodexProvider {
             Some(reprobe_timeout(self.timeout)),
         ) {
             Ok(result) => {
-                let status_val = result
-                    .get("thread")
-                    .and_then(|t| t.get("status"))
-                    .or_else(|| result.get("status"));
+                let Some(thread) = result.get("thread") else {
+                    return Err("复核未返回目标会话，已中止操作".into());
+                };
+                if thread.get("id").and_then(Value::as_str) != Some(session_id) {
+                    return Err("复核返回的会话 ID 与目标不一致，已中止操作".into());
+                }
+                let status_val = thread.get("status");
                 let live_status = status_name(status_val);
                 if live_status == "active" || live_status.starts_with("active:") {
                     client.close(true);
                     return Err(abort_msg.to_string());
                 }
+                if require_idle && live_status != "idle" {
+                    return Err("会话状态已变为未知，请刷新后重新确认删除".into());
+                }
                 Ok(())
             }
-            Err(err) if err.is_method_not_found() => Ok(()),
+            Err(err) if err.is_method_not_found() && !require_idle => Ok(()),
             Err(err) => {
                 client.close(false);
                 Err(normalize_text(&err.to_string()))
@@ -1413,19 +1467,21 @@ impl Provider for CodexProvider {
         if let Some(ref bin) = self.bin {
             progress("共享连接不可用，正在启动独立 Codex 服务".to_string());
             match AppServerClient::connect_stdio(bin, &self.root, self.timeout) {
-                Ok(mut client) => match self.query_app_server(&mut client, dir_ref, false, progress) {
-                    Ok(sessions) => {
-                        client.close(true);
-                        return DiscoveryResult {
-                            sessions,
-                            fallback_note: None,
-                        };
+                Ok(mut client) => {
+                    match self.query_app_server(&mut client, dir_ref, false, progress) {
+                        Ok(sessions) => {
+                            client.close(true);
+                            return DiscoveryResult {
+                                sessions,
+                                fallback_note: None,
+                            };
+                        }
+                        Err(err) => {
+                            client.close(false);
+                            errors.push(err.to_string());
+                        }
                     }
-                    Err(err) => {
-                        client.close(false);
-                        errors.push(err.to_string());
-                    }
-                },
+                }
                 Err(err) => errors.push(err.to_string()),
             }
         } else {
@@ -1450,6 +1506,9 @@ impl Provider for CodexProvider {
 
         let mut client = match self.connect_shared_for_action() {
             Ok(Some(client)) => client,
+            Ok(None) if session.runtime_state == SessionRuntimeState::Idle => {
+                return ActionResult::err("共享服务已断开，无法确认仍为空闲，请刷新后重新确认删除");
+            }
             Ok(None) => {
                 // Socket absent or stale (ConnectionRefused) BEFORE sending `thread/delete`; safe to fall back.
                 return self.run_codex_action(&["delete", "--force", &session.session_id]);
@@ -1461,6 +1520,7 @@ impl Provider for CodexProvider {
         if let Err(msg) = self.ensure_shared_thread_not_running(
             &mut client,
             &session.session_id,
+            session.runtime_state == SessionRuntimeState::Idle,
             "会话正在运行，已中止删除",
         ) {
             return ActionResult::err(msg);
@@ -1493,6 +1553,7 @@ impl Provider for CodexProvider {
                 if let Err(msg) = self.ensure_shared_thread_not_running(
                     &mut client,
                     &session.session_id,
+                    false,
                     "会话正在运行，已中止归档",
                 ) {
                     return ActionResult::err(msg);
@@ -1576,7 +1637,11 @@ impl Provider for CodexProvider {
                 description,
                 impact,
                 basis,
-                action: if complete { action } else { "只读".to_string() },
+                action: if complete {
+                    action
+                } else {
+                    "只读".to_string()
+                },
                 complete,
                 purge_target: None,
             });
@@ -1629,9 +1694,7 @@ impl Provider for CodexProvider {
                 "会话 {}：进入 sessions/ 按 2 找大文件；用 Codex 删除，归档不省空间。",
                 human_size(Some(sessions))
             ),
-            format!(
-                "数据库空闲页 {free_label}：有压缩潜力；当前只读，不直接删除数据库或 WAL。"
-            ),
+            format!("数据库空闲页 {free_label}：有压缩潜力；当前只读，不直接删除数据库或 WAL。"),
             format!(
                 "插件 {}、.tmp {}：用 Codex 卸载不用的插件；.tmp 可能正在使用。",
                 human_size(Some(plugins)),
@@ -1644,7 +1707,12 @@ impl Provider for CodexProvider {
         ]
     }
 
-    fn purge_project(&self, _target_path: &str, _dry_run: bool) -> ActionResult {
+    fn purge_project(
+        &self,
+        _project_dir: &Path,
+        _target_path: &str,
+        _dry_run: bool,
+    ) -> ActionResult {
         ActionResult::err("Codex 不支持按项目清理")
     }
 }
@@ -1971,10 +2039,8 @@ for raw in sys.stdin:
                                 Some(false),
                                 "thread/read must pass includeTurns: false"
                             );
-                            let thread_id = params
-                                .get("threadId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
+                            let thread_id =
+                                params.get("threadId").and_then(Value::as_str).unwrap_or("");
                             Some(json!({
                                 "id": id,
                                 "result": {
@@ -2095,9 +2161,11 @@ for raw in sys.stdin:
         assert_eq!(by_name["sessions"].action, "会话");
         assert_eq!(by_name["sessions"].source, ProviderKind::Codex);
         assert_eq!(by_name["thread_history_1.sqlite"].action, "只读");
-        assert!(by_name["thread_history_1.sqlite"]
-            .description
-            .contains("会话分页历史库"));
+        assert!(
+            by_name["thread_history_1.sqlite"]
+                .description
+                .contains("会话分页历史库")
+        );
 
         let cache_entries = provider
             .list_data_entries(&root.path().join("cache"))
@@ -2236,7 +2304,10 @@ for raw in sys.stdin:
                 .map(|s| (s.session_id.as_str(), s))
                 .collect();
             assert!(!by_id.contains_key("--bad-ws"));
-            assert_eq!(by_id["s-active"].runtime_state, SessionRuntimeState::Running);
+            assert_eq!(
+                by_id["s-active"].runtime_state,
+                SessionRuntimeState::Running
+            );
             assert_eq!(
                 by_id["s-approval"].runtime_state,
                 SessionRuntimeState::Running
@@ -2350,7 +2421,10 @@ for raw in sys.stdin:
                 .iter()
                 .map(|s| (s.session_id.as_str(), s))
                 .collect();
-            assert_eq!(by_id["t-active"].runtime_state, SessionRuntimeState::Running);
+            assert_eq!(
+                by_id["t-active"].runtime_state,
+                SessionRuntimeState::Running
+            );
             assert_eq!(by_id["t-idle"].runtime_state, SessionRuntimeState::Unknown);
             assert_eq!(
                 by_id["t-not-loaded"].runtime_state,
@@ -2421,8 +2495,11 @@ for raw in sys.stdin:
         )
         .unwrap();
 
-        let local_provider =
-            CodexProvider::with_config(local_root.path().to_path_buf(), None, Duration::from_secs(5));
+        let local_provider = CodexProvider::with_config(
+            local_root.path().to_path_buf(),
+            None,
+            Duration::from_secs(5),
+        );
         let local_disc = local_provider.discover_sessions(None, &noop_progress);
         assert!(local_disc.fallback_note.is_some());
         assert_eq!(local_disc.sessions.len(), 2);
@@ -2481,11 +2558,8 @@ for raw in sys.stdin:
 
         let listener = UnixListener::bind(&sock_path).unwrap();
         let server = thread::spawn(move || {
-            // 3 socket connections:
-            // 1) thread/read returns active -> must abort before thread/delete
-            // 2) thread/read returns -32601 -> proceeds to thread/delete -> ok
-            // 3) thread/read returns "method not found" -> proceeds to thread/delete -> ok
-            for conn_idx in 0..3 {
+            // Active, two old-server replies, then idle -> unknown and already unknown.
+            for conn_idx in 0..6 {
                 let (stream, _) = listener.accept().unwrap();
                 let mut ws = tungstenite::accept(stream).unwrap();
                 while let Ok(msg) = ws.read() {
@@ -2507,6 +2581,12 @@ for raw in sys.stdin:
                                 "id": id,
                                 "result": {"thread": {"id": "sess-now-active", "status": {"type": "active"}}}
                             })),
+                            5 => Some(json!({
+                                "id": id, "result": {"thread": {"id": "other", "status": {"type":"idle"}}}
+                            })),
+                            3 | 4 => Some(json!({
+                                "id": id, "result": {"thread": {"id": "sess-live", "status": {"type":"notLoaded"}}}
+                            })),
                             1 => Some(json!({
                                 "id": id,
                                 "error": {"code": -32601, "message": "not implemented"}
@@ -2517,7 +2597,7 @@ for raw in sys.stdin:
                             })),
                         },
                         "thread/delete" => {
-                            if conn_idx == 0 {
+                            if matches!(conn_idx, 0 | 3 | 5) {
                                 active_abort_flag.store(true, Ordering::SeqCst);
                             }
                             Some(json!({"id": id, "result": {}}))
@@ -2580,14 +2660,28 @@ for raw in sys.stdin:
         assert!(!sentinel_file.exists());
 
         // 4) Conn 1: thread/read returns -32601 -> proceeds to thread/delete.
-        let old_server_1 = make_sess("sess-old-1", SessionRuntimeState::Idle);
+        let old_server_1 = make_sess("sess-old-1", SessionRuntimeState::Unknown);
         let ok_1 = provider.delete_session(&old_server_1, false);
-        assert!(ok_1.ok, "expected -32601 fallback to thread/delete: {ok_1:?}");
+        assert!(
+            ok_1.ok,
+            "expected -32601 fallback to thread/delete: {ok_1:?}"
+        );
 
         // 5) Conn 2: thread/read returns "Method not found" -> proceeds to thread/delete.
-        let old_server_2 = make_sess("sess-old-2", SessionRuntimeState::Idle);
+        let old_server_2 = make_sess("sess-old-2", SessionRuntimeState::Unknown);
         let ok_2 = provider.delete_session(&old_server_2, false);
-        assert!(ok_2.ok, "expected method-not-found fallback to thread/delete: {ok_2:?}");
+        assert!(
+            ok_2.ok,
+            "expected method-not-found fallback to thread/delete: {ok_2:?}"
+        );
+        let idle = make_sess("sess-live", SessionRuntimeState::Idle);
+        let result = provider.delete_session(&idle, false);
+        assert!(!result.ok && result.detail.contains("未知"));
+        assert!(!active_abort_sent_delete.load(Ordering::SeqCst));
+        let unknown = make_sess("sess-live", SessionRuntimeState::Unknown);
+        assert!(provider.delete_session(&unknown, false).ok);
+        assert!(!provider.delete_session(&idle, false).ok);
+        assert!(!active_abort_sent_delete.load(Ordering::SeqCst));
         assert!(!sentinel_file.exists());
 
         server.join().unwrap();
@@ -2645,11 +2739,14 @@ for raw in sys.stdin:
             lines.push(filler.clone());
         }
         // Oversized 300 KiB line in the tail region (> 256 KiB preview line cap)
-        lines.push(json!({
-            "timestamp": "2026-12-14T01:00:02Z",
-            "type": "response_item",
-            "payload": {"type": "function_call_output", "output": "z".repeat(300 * 1024)}
-        }).to_string());
+        lines.push(
+            json!({
+                "timestamp": "2026-12-14T01:00:02Z",
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "output": "z".repeat(300 * 1024)}
+            })
+            .to_string(),
+        );
         lines.push(make_msg("user", "input_text", "Recent U1"));
         lines.push(make_msg("assistant", "output_text", "Recent A1"));
         lines.push(make_msg("user", "input_text", "Recent U2"));
@@ -2866,7 +2963,9 @@ for raw in sys.stdin:
                             } else {
                                 json!({"type": "idle"})
                             };
-                            Some(json!({"id": id, "result": {"thread": {"id": "s1", "status": st}}}))
+                            Some(
+                                json!({"id": id, "result": {"thread": {"id": "sess-busy", "status": st}}}),
+                            )
                         }
                         _ => None,
                     };
@@ -2883,7 +2982,10 @@ for raw in sys.stdin:
             Duration::from_secs(5),
         );
         assert!(!provider.toggle_archive(&sess).ok);
-        assert!(!cli_log.exists(), "archive must abort when thread/read reports active");
+        assert!(
+            !cli_log.exists(),
+            "archive must abort when thread/read reports active"
+        );
 
         assert!(provider.toggle_archive(&sess).ok);
         archive_guard_server.join().unwrap();
@@ -2894,11 +2996,20 @@ for raw in sys.stdin:
         );
 
         // 3) Stale socket file (`ConnectionRefused` after listener dropped) safely falls back to CLI with `CODEX_HOME`.
-        let stale_del = provider.delete_session(&sess, false);
+        assert!(!provider.delete_session(&sess, false).ok);
+        assert!(!fs::read_to_string(&cli_log).unwrap().contains("delete"));
+        let unknown = Session {
+            runtime_state: SessionRuntimeState::Unknown,
+            ..sess.clone()
+        };
+        let stale_del = provider.delete_session(&unknown, false);
         assert!(stale_del.ok, "stale socket should fall back: {stale_del:?}");
         let calls_after_stale = fs::read_to_string(&cli_log).unwrap();
         assert!(
-            calls_after_stale.contains(&format!("{}|delete --force sess-busy", root.path().display())),
+            calls_after_stale.contains(&format!(
+                "{}|delete --force sess-busy",
+                root.path().display()
+            )),
             "calls={calls_after_stale}"
         );
         assert_eq!(
@@ -3016,7 +3127,11 @@ for raw in sys.stdin:
         let start = Instant::now();
         let disc = provider.discover_sessions(Some(Path::new(&proj_str)), &noop_progress);
         let elapsed = start.elapsed();
-        assert!(disc.fallback_note.is_none(), "fallback={:?}", disc.fallback_note);
+        assert!(
+            disc.fallback_note.is_none(),
+            "fallback={:?}",
+            disc.fallback_note
+        );
         assert!(
             elapsed < Duration::from_millis(1500),
             "AppServerClient::close must not hang on grandchild pipes (elapsed={elapsed:?})"
@@ -3030,7 +3145,11 @@ for raw in sys.stdin:
 
         // Verify cwd sanitization at ingestion on unfiltered discovery
         let all = provider.discover_sessions(None, &noop_progress);
-        let ctrl_sess = all.sessions.iter().find(|s| s.session_id == "ctrl-cwd").unwrap();
+        let ctrl_sess = all
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "ctrl-cwd")
+            .unwrap();
         assert!(!ctrl_sess.cwd.contains('\t'));
         assert!(!ctrl_sess.cwd.contains('\x1b'));
 
@@ -3070,8 +3189,11 @@ for raw in sys.stdin:
         std::os::unix::fs::symlink(outside.path(), local_root.path().join("sessions")).unwrap();
         std::os::unix::fs::symlink(outside.path(), local_root.path().join("archived_sessions"))
             .unwrap();
-        let local_provider =
-            CodexProvider::with_config(local_root.path().to_path_buf(), None, Duration::from_secs(5));
+        let local_provider = CodexProvider::with_config(
+            local_root.path().to_path_buf(),
+            None,
+            Duration::from_secs(5),
+        );
         let local_disc = local_provider.discover_sessions(None, &noop_progress);
         assert!(local_disc.sessions.is_empty());
     }
@@ -3191,6 +3313,9 @@ exit 1
             Err(err) => err,
         };
         assert!(err.is_not_found, "expected is_not_found=true, got {err:?}");
-        assert!(matches!(CodexProvider::classify_shared_connect(Err(err)), Ok(None)));
+        assert!(matches!(
+            CodexProvider::classify_shared_connect(Err(err)),
+            Ok(None)
+        ));
     }
 }
