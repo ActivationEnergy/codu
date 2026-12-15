@@ -1,3 +1,4 @@
+mod dsh;
 use crate::fs_util::{
     canonical_directory, compact_session_size_summary, data_size, display_width, expand_tilde,
     fit_text, fit_text_end, human_size, is_absolute_or_tilde, is_safe_session_id,
@@ -111,6 +112,7 @@ pub enum Overlay {
         local_targets: Vec<Session>,
         unknown_count: usize,
         hidden_count: usize,
+        skipped_dsh: usize,
         skipped_running: usize,
         skipped_needs_local: usize,
         skipped_unavailable: usize,
@@ -161,6 +163,9 @@ pub struct TuiApp {
     pub delete_confirm_all: bool,
     pub status_message: Option<String>,
     pub should_quit: bool,
+    pending_copy: Option<Session>,
+    detail_scroll: u16,
+    dsh_note: Option<String>,
     pub pending_resume: Option<ResumeRequest>,
     pub pending_refresh: Option<RefreshTarget>,
     last_resumed_key: Option<(ProviderKind, String)>,
@@ -217,6 +222,9 @@ impl TuiApp {
             delete_confirm_all: false,
             status_message: None,
             should_quit: false,
+            pending_copy: None,
+            detail_scroll: 0,
+            dsh_note: None,
             pending_resume: None,
             pending_refresh: None,
             last_resumed_key: None,
@@ -355,53 +363,42 @@ impl TuiApp {
         let dir_filter = self.directory_filter.as_deref();
         let mut fallback_notes: Vec<String> = Vec::new();
 
-        match target {
-            RefreshTarget::All => {
-                let results = std::thread::scope(|scope| {
-                    let handles: Vec<_> = self
-                        .providers
-                        .iter()
-                        .map(|provider| {
-                            scope.spawn(move || {
-                                let label = provider.label();
-                                let res = provider.discover_sessions(dir_filter, &|_| {});
-                                (label, res)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .filter_map(|h| h.join().ok())
-                        .collect::<Vec<_>>()
-                });
-
-                let mut refreshed = Vec::new();
-                for (label, res) in results {
-                    if let Some(note) = res.fallback_note {
-                        fallback_notes.push(format!("{label}: {note}"));
-                    }
-                    refreshed.extend(res.sessions);
-                }
-                annotate_current_dir(&mut refreshed, self.launch_cwd.as_deref());
-                refreshed.sort_by_key(|s| Reverse(s.updated));
-                self.sessions = refreshed;
-            }
-            RefreshTarget::Single(kind) => {
-                let Some(provider) = self.provider_for(kind) else {
-                    self.status_message = Some(format!("未找到 {} provider", kind.label()));
-                    return;
-                };
-                let res = provider.discover_sessions(dir_filter, &|_| {});
-                if let Some(note) = res.fallback_note {
-                    fallback_notes.push(format!("{}: {note}", provider.label()));
-                }
-                let mut refreshed = res.sessions;
-                annotate_current_dir(&mut refreshed, self.launch_cwd.as_deref());
-                self.sessions.retain(|s| s.source != kind);
-                self.sessions.extend(refreshed);
-                self.sessions.sort_by_key(|s| Reverse(s.updated));
-            }
+        let only = match target {
+            RefreshTarget::All => None,
+            RefreshTarget::Single(kind) => Some(kind),
+        };
+        let results =
+            crate::providers::discover_sources(&self.providers, only, dir_filter, &|_| {});
+        if results.is_empty() {
+            self.status_message = Some("无法刷新来源".into());
+            return;
         }
+        for (kind, mut res) in results {
+            if kind == ProviderKind::Dsh {
+                if let Some(identity) = res.unreadable_root {
+                    res.sessions.extend(
+                        self.sessions
+                            .iter()
+                            .filter(|s| {
+                                s.source == kind
+                                    && s.dsh.as_ref().is_some_and(|m| m.root_id == Some(identity))
+                            })
+                            .cloned(),
+                    );
+                    if !res.sessions.is_empty() {
+                        res.fallback_note = Some("DSH 读取失败，仍显示上次结果，请刷新".into());
+                    }
+                }
+                self.dsh_note = res.fallback_note.clone();
+            }
+            if let Some(note) = res.fallback_note {
+                fallback_notes.push(format!("{}: {note}", kind.label()));
+            }
+            annotate_current_dir(&mut res.sessions, self.launch_cwd.as_deref());
+            self.sessions.retain(|s| s.source != kind);
+            self.sessions.extend(res.sessions);
+        }
+        self.sessions.sort_by_key(|s| Reverse(s.updated));
 
         let valid_keys: HashSet<(ProviderKind, String)> =
             self.sessions.iter().map(Session::key).collect();
@@ -459,7 +456,9 @@ impl TuiApp {
             let mut roots = Vec::with_capacity(self.providers.len());
             for (idx, provider) in self.providers.iter().enumerate() {
                 let root = provider.root_dir();
-                let (size_bytes, complete, updated, status) = if root.exists() {
+                let (size_bytes, complete, updated, status) = if !provider.data_root_is_safe() {
+                    (0, false, DateTime::UNIX_EPOCH, "不可读取")
+                } else if root.exists() {
                     let measure_root = if fs::symlink_metadata(&root)
                         .is_ok_and(|m| m.file_type().is_symlink())
                         && fs::metadata(&root).is_ok_and(|m| m.is_dir())
@@ -743,6 +742,9 @@ impl TuiApp {
                 }
                 _ => {}
             },
+            Overlay::SessionDetail { session, .. } if session.source == ProviderKind::Dsh => {
+                self.dsh_key(&session, key.code)
+            }
             Overlay::SessionDetail { session, .. } => match key.code {
                 KeyCode::Char('r') => {
                     self.overlay = None;
@@ -783,6 +785,21 @@ impl TuiApp {
         }
         let visible = self.visible_sessions();
         let count = visible.len();
+        // Never apply a destructive shortcut to hidden marks from an empty DSH view.
+        if visible.is_empty()
+            && matches!(key.code, KeyCode::Char('d' | 'a'))
+            && (self.source_filter == Some(ProviderKind::Dsh) || self.dsh_query())
+        {
+            self.status_message = Some(crate::providers::dsh::READ_ONLY.into());
+            return;
+        }
+        if let Some(session) = visible.get(self.session_selected)
+            && session.source == ProviderKind::Dsh
+            && matches!(key.code, KeyCode::Char('r' | 'c' | 'a' | 'd'))
+        {
+            self.dsh_key(session, key.code);
+            return;
+        }
 
         match key.code {
             KeyCode::Down | KeyCode::Char('j' | 'J') => {
@@ -892,14 +909,7 @@ impl TuiApp {
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'L') => {
                 if let Some(session) = visible.get(self.session_selected) {
-                    let preview = self
-                        .provider_for(session.source)
-                        .map(|p| p.session_preview(session, DETAIL_PREVIEW_MESSAGES))
-                        .unwrap_or_default();
-                    self.overlay = Some(Overlay::SessionDetail {
-                        session: session.clone(),
-                        preview,
-                    });
+                    self.open_detail(session);
                 }
             }
             KeyCode::Char('a') => {
@@ -971,10 +981,17 @@ impl TuiApp {
                 .count()
         };
 
+        let skipped_dsh = targets
+            .iter()
+            .filter(|s| s.source == ProviderKind::Dsh)
+            .count();
         let mut supported = Vec::new();
         let mut skipped_unsupported = 0usize;
         let mut skipped_running = 0usize;
         for session in targets {
+            if session.source == ProviderKind::Dsh {
+                continue;
+            }
             let can_archive = self
                 .provider_for(session.source)
                 .is_some_and(|p| p.capabilities().can_archive);
@@ -989,6 +1006,9 @@ impl TuiApp {
 
         if supported.is_empty() {
             let mut reasons = Vec::new();
+            if skipped_dsh > 0 {
+                reasons.push(format!("跳过 DSH 只读项 {skipped_dsh} 条"));
+            }
             if skipped_running > 0 {
                 reasons.push(format!("正在运行禁止归档 {skipped_running} 个"));
             }
@@ -1059,6 +1079,9 @@ impl TuiApp {
             self.clamp_session_selection(visible_count);
         }
         let mut parts = Vec::new();
+        if skipped_dsh > 0 {
+            parts.push(format!("跳过 DSH 只读项 {skipped_dsh} 条"));
+        }
         if ok_count > 0 || fail_count == 0 {
             parts.push(format!("已归档/恢复 {ok_count} 个会话"));
         }
@@ -1103,6 +1126,10 @@ impl TuiApp {
         let mut skipped_unavailable = 0usize;
         let mut single_skip_reason: Option<String> = None;
         let target_total = targets.len();
+        let skipped_dsh = targets
+            .iter()
+            .filter(|s| s.source == ProviderKind::Dsh)
+            .count();
 
         for session in targets {
             let assessment = evaluate_delete_policy(&session, self.allow_local_delete);
@@ -1131,7 +1158,9 @@ impl TuiApp {
         }
 
         if official.is_empty() && local.is_empty() {
-            if let Some(reason) = single_skip_reason {
+            if skipped_dsh == target_total {
+                self.status_message = Some(format!("跳过 DSH 只读项 {skipped_dsh} 条，未执行删除"));
+            } else if let Some(reason) = single_skip_reason {
                 self.status_message = Some(format!("无法删除：{reason}"));
             } else {
                 let mut parts = Vec::new();
@@ -1166,7 +1195,7 @@ impl TuiApp {
             None => 0,
         };
 
-        if !has_local && unknown_count == 0 && hidden_count == 0 {
+        if !has_local && unknown_count == 0 && hidden_count == 0 && skipped_dsh == 0 {
             if self.delete_confirm_all {
                 self.execute_deletes(
                     &official,
@@ -1195,6 +1224,7 @@ impl TuiApp {
                 local_targets: local,
                 unknown_count,
                 hidden_count,
+                skipped_dsh,
                 skipped_running,
                 skipped_needs_local,
                 skipped_unavailable,
@@ -1731,7 +1761,11 @@ impl TuiApp {
             }
             ActiveView::Data => self.render_data_table(frame, chunks[2], chunks[3]),
         }
-        self.render_bottom_bar(frame, chunks[4]);
+        self.render_bottom_bar(
+            frame,
+            chunks[4],
+            visible_sessions.get(self.session_selected),
+        );
 
         if let Some(overlay) = self.overlay.clone() {
             self.render_overlay(frame, area, &overlay);
@@ -1827,6 +1861,9 @@ impl TuiApp {
                     } else {
                         deferred_marked = Some(format!("已选:{}", self.marked.len()));
                     }
+                }
+                if let Some(note) = &self.dsh_note {
+                    left_parts.push(format!("DSH {note}"));
                 }
                 left_parts.push(count_parts.join(" "));
                 if cur_dir_count > 0 {
@@ -1952,8 +1989,8 @@ impl TuiApp {
 
         let rows_height = body_area.height as usize;
         if visible.is_empty() {
-            let empty =
-                Paragraph::new(" （没有匹配的会话）").style(Style::default().fg(Color::DarkGray));
+            let empty = Paragraph::new(format!(" （{}）", self.empty_sessions_hint()))
+                .style(Style::default().fg(Color::DarkGray));
             frame.render_widget(empty, body_area);
             return;
         }
@@ -1975,6 +2012,7 @@ impl TuiApp {
             .take(rows_height)
         {
             let is_selected = i == self.session_selected;
+            let is_dsh = session.source == ProviderKind::Dsh;
             let is_marked = self.marked.contains(&session.key());
             let del_mode = evaluate_delete_policy(session, self.allow_local_delete).mode;
 
@@ -2021,16 +2059,42 @@ impl TuiApp {
                 Span::styled(marker, marker_style),
                 Span::styled(fit_text(session.source.as_str(), 6), base_style),
                 Span::styled(" ", base_style),
-                Span::styled(fit_text(session.runtime_state.as_str(), 8), status_style),
+                Span::styled(
+                    fit_text(
+                        if is_dsh {
+                            "未探测"
+                        } else {
+                            session.runtime_state.as_str()
+                        },
+                        8,
+                    ),
+                    status_style,
+                ),
                 Span::styled(" ", base_style),
-                Span::styled(fit_text(del_mode.tui_label(), 6), del_style),
+                Span::styled(
+                    fit_text(
+                        if is_dsh {
+                            "只读"
+                        } else {
+                            del_mode.tui_label()
+                        },
+                        6,
+                    ),
+                    del_style,
+                ),
                 Span::styled(" ", base_style),
                 Span::styled(format!("{:>7}", human_size(session.size_bytes)), base_style),
                 Span::styled(" ", base_style),
             ];
 
             if layout.updated_width > 0 {
-                let fmt = if layout.updated_width >= 16 {
+                let fmt = if is_dsh && session.dsh.as_ref().is_some_and(|m| m.has_mtime) {
+                    if layout.updated_width >= 16 {
+                        "%y-%m-%d %H:%M*"
+                    } else {
+                        "%m%d %H:%M*"
+                    }
+                } else if layout.updated_width >= 16 {
                     "%Y-%m-%d %H:%M"
                 } else {
                     "%m-%d %H:%M"
@@ -2239,7 +2303,7 @@ impl TuiApp {
         frame.render_widget(Paragraph::new(lines), body_area);
     }
 
-    fn render_bottom_bar(&self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_bottom_bar(&self, frame: &mut Frame<'_>, area: Rect, selected: Option<&Session>) {
         let (text, style) = if self.search_active {
             (
                 format!(
@@ -2257,6 +2321,9 @@ impl TuiApp {
             )
         } else {
             let hint = match self.view {
+                ActiveView::Sessions if selected.is_some_and(|s| s.source == ProviderKind::Dsh) => {
+                    " Enter 核对  c 复制 ID  / 搜索  Ctrl+R 刷新  * 日志修改时间"
+                }
                 ActiveView::Sessions => {
                     " / 搜索  f 筛选  s 源  0-7/o 排序  Space 标记  a 归档  d 删除  r 恢复  Ctrl+R 刷新  Tab 数据  ? 帮助"
                 }
@@ -2273,8 +2340,11 @@ impl TuiApp {
         frame.render_widget(Paragraph::new(text).style(style), area);
     }
 
-    fn render_overlay(&self, frame: &mut Frame<'_>, area: Rect, overlay: &Overlay) {
+    fn render_overlay(&mut self, frame: &mut Frame<'_>, area: Rect, overlay: &Overlay) {
         match overlay {
+            Overlay::SessionDetail { session, preview } if session.source == ProviderKind::Dsh => {
+                dsh::detail(frame, area, session, preview, &mut self.detail_scroll);
+            }
             Overlay::SessionDetail { session, preview } => {
                 let modal_area = centered_rect(88, 84, area);
                 frame.render_widget(Clear, modal_area);
@@ -2496,6 +2566,7 @@ impl TuiApp {
                 local_targets,
                 unknown_count,
                 hidden_count,
+                skipped_dsh,
                 skipped_running,
                 skipped_needs_local,
                 skipped_unavailable,
@@ -2529,6 +2600,11 @@ impl TuiApp {
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
+                    )));
+                }
+                if *skipped_dsh > 0 {
+                    body_lines.push(Line::from(format!(
+                        "跳过 DSH 只读项 {skipped_dsh} 条（已计入不可删）"
                     )));
                 }
                 if *hidden_count > 0 {
@@ -2640,6 +2716,7 @@ impl TuiApp {
                                 .to_string(),
                             "Space        标记/取消标记会话（供批量 a/d 操作）".to_string(),
                             "a / d / r    归档恢复 / 删除 / 进入恢复会话".to_string(),
+                            "DSH 只读     c 复制 ID，r 查找说明，* 为日志修改时间".into(),
                             "Ctrl+R       刷新会话列表（或当前数据目录）".to_string(),
                             "Enter/l, h   进入详情（支持预览与 r/d）或目录 / 返回上级".to_string(),
                             "i / R        数据项详情 / 查看当前工具数据目录建议".to_string(),
@@ -2927,6 +3004,7 @@ pub fn run_tui(
     directory_filter: Option<PathBuf>,
     launch_cwd: Option<PathBuf>,
     initial_query: String,
+    dsh_note: Option<String>,
 ) -> io::Result<()> {
     let mut guard = TerminalGuard::new();
     enable_raw_mode()?;
@@ -2943,6 +3021,7 @@ pub fn run_tui(
         launch_cwd,
         initial_query,
     );
+    app.dsh_note = dsh_note;
     let result = (|| -> io::Result<()> {
         loop {
             terminal.draw(|frame| app.render(frame))?;
@@ -2969,6 +3048,10 @@ pub fn run_tui(
                 continue;
             }
 
+            if let Some(request) = app.pending_copy.take() {
+                app.finish_copy(&request, dsh::copy_local);
+                continue;
+            }
             if let Some(req) = app.pending_resume.take() {
                 disable_raw_mode()?;
                 execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -3025,6 +3108,7 @@ mod tests {
         cwd: &str,
     ) -> Session {
         let (has_official_delete, has_local_delete, path) = match source {
+            ProviderKind::Dsh => (false, false, None),
             ProviderKind::Codex => (true, false, None),
             ProviderKind::Agy => (
                 false,
@@ -3040,6 +3124,7 @@ mod tests {
             ),
         };
         Session {
+            dsh: None,
             source,
             updated: Utc.timestamp_opt(secs, 0).single().unwrap(),
             state: "active".to_string(),
@@ -3131,6 +3216,7 @@ mod tests {
                 .unwrap()
                 .push(directory.map(Path::to_path_buf));
             DiscoveryResult {
+                unreadable_root: None,
                 sessions: self.discovered_sessions.lock().unwrap().clone(),
                 fallback_note: None,
             }
@@ -4975,6 +5061,7 @@ mod tests {
             local_targets: vec![local_target],
             unknown_count: 0,
             hidden_count: 0,
+            skipped_dsh: 0,
             skipped_running: 0,
             skipped_needs_local: 0,
             skipped_unavailable: 0,
@@ -5232,5 +5319,137 @@ mod tests {
                 && purge_status.contains("permission denied test"),
             "execute_purge must append refresh error, got: {purge_status}"
         );
+    }
+
+    #[test]
+    fn dsh_cursor_and_mixed_marks_cannot_inherit_automatic_confirmation() {
+        let codex = MockProvider::new(
+            ProviderKind::Codex,
+            codex_caps(),
+            PathBuf::from("/tmp/codex"),
+        );
+        let deleted = codex.deleted.clone();
+        let archived = codex.archived.clone();
+        let c = make_session(
+            ProviderKind::Codex,
+            "codex-target",
+            100,
+            Some(42),
+            "other",
+            "/work",
+        );
+        let d = make_session(
+            ProviderKind::Dsh,
+            "dsh-target",
+            200,
+            Some(300),
+            "只读",
+            "/work",
+        );
+        let mut app = TuiApp::new(
+            vec![Box::new(codex)],
+            vec![d.clone(), c.clone()],
+            true,
+            None,
+            None,
+            String::new(),
+        );
+        app.delete_confirm_all = true;
+        app.marked.insert(c.key());
+        app.session_query = "src:dsh".into();
+        for ch in ['a', 'd'] {
+            app.handle_key(key(KeyCode::Char(ch)));
+            assert!(app.overlay.is_none());
+            assert!(app.status_message.as_ref().unwrap().contains("只读"));
+            assert!(deleted.lock().unwrap().is_empty() && archived.lock().unwrap().is_empty());
+        }
+        app.session_query = "src:dsh missing".into();
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(archived.lock().unwrap().is_empty());
+        app.session_query.clear();
+        app.session_selected = 1;
+        app.marked.clear();
+        app.marked.insert(d.key());
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.overlay.is_none() && deleted.lock().unwrap().is_empty());
+        app.marked.insert(c.key());
+        app.handle_key(key(KeyCode::Char('d')));
+        let Some(Overlay::ConfirmDeleteStrict {
+            official_targets,
+            skipped_dsh,
+            size_summary,
+            ..
+        }) = &app.overlay
+        else {
+            panic!("expected strict confirmation")
+        };
+        assert_eq!(*skipped_dsh, 1);
+        assert_eq!(official_targets.len(), 1);
+        assert_eq!(
+            size_summary,
+            &session_size_summary(std::slice::from_ref(&c))
+        );
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(deleted.lock().unwrap().is_empty());
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(*deleted.lock().unwrap(), vec!["codex-target"]);
+        assert_eq!(app.sessions, vec![d]);
+    }
+
+    #[test]
+    fn dsh_detail_copy_fallback_and_refresh_preserve_the_selected_id() {
+        use crate::providers::DshProvider;
+        use ratatui::backend::TestBackend;
+        let dir = TempDir::new().unwrap();
+        let p = DshProvider::with_home(dir.path().to_owned());
+        let file = p
+            .root_dir()
+            .join("project/session-0123456789/session.v4.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file,concat!(
+            "{\"type\":\"session\",\"version\":4,\"id\":\"session-0123456789\",\"createdAt\":1234,\"isSeeded\":false,\"delegationDepth\":0}\n",
+            "{\"type\":\"user/message\",\"data\":{\"source\":{\"kind\":\"user\"},\"content\":[{\"type\":\"text\",\"text\":\"CSV 导出\"}]}}\n"
+        )).unwrap();
+        let rows = p.discover_sessions(None, &|_| {}).sessions;
+        assert_eq!(rows.len(), 1);
+        let mut app = TuiApp::new(vec![Box::new(p)], rows, false, None, None, "src:dsh".into());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let screen = buffer_text(terminal.backend().buffer());
+        for text in ["未探测", "只读", "复制 ID"] {
+            assert!(screen.contains(text), "{screen}");
+        }
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.pending_resume.is_none() && app.pending_copy.is_none());
+        terminal.draw(|f| app.render(f)).unwrap();
+        let detail = buffer_text(terminal.backend().buffer());
+        for text in ["开场提问", "CSV 导出", "session-0123456789", "Esc 返回"] {
+            assert!(detail.contains(text), "{detail}");
+        }
+        app.handle_key(key(KeyCode::Char('c')));
+        let request = app.pending_copy.take().unwrap();
+        app.finish_copy(&request, |id| {
+            assert_eq!(id, "session-0123456789");
+            true
+        });
+        assert!(app.status_message.as_ref().unwrap().contains("已复制"));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('c')));
+        let request = app.pending_copy.take().unwrap();
+        app.finish_copy(&request, |_| false);
+        assert!(app.status_message.as_ref().unwrap().contains("手动"));
+        let mut narrow = Terminal::new(TestBackend::new(42, 12)).unwrap();
+        app.handle_key(key(KeyCode::Down));
+        narrow.draw(|f| app.render(f)).unwrap();
+        assert!(buffer_text(narrow.backend().buffer()).contains("复制 ID"));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.pending_copy.is_none());
+        app.handle_key(key(KeyCode::Esc));
+        fs::remove_file(file).unwrap();
+        app.finish_copy(&request, |_| panic!("must not copy stale session"));
+        app.execute_refresh(RefreshTarget::All);
+        assert!(app.sessions.is_empty());
     }
 }

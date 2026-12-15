@@ -2,12 +2,14 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-A Rust-based terminal browser for local **Codex**, **AGY** (Antigravity), and **Claude Code** sessions and data directories. Inspired by `ncdu` and `top`, it lets you inspect, filter, sort, and clean sessions across multiple local AI coding tools and browse their data directories in one interface.
+A Rust-based terminal browser for local **Codex**, **AGY** (Antigravity), and **Claude Code** sessions and data directories, with opt-in read-only support for **DeepSeek Harness (DSH)**. Inspired by `ncdu` and `top`, it lets you inspect, filter, sort, and clean sessions across multiple local AI coding tools and browse their data directories in one interface.
+
+[Feature matrix, evidence and limitations (Chinese)](docs/capabilities.md) · [DeepSeek Harness integration notes (Chinese)](docs/dsh-feasibility.md)
 
 > [!WARNING]
 > This project is experimental. Deletion is permanent. Read the [Security model](#security-model) and [Known limitations](#known-limitations) before relying on it for routine cleanup.
 
-This is an unofficial community project and is not affiliated with OpenAI, Google, or Anthropic.
+This is an unofficial community project and is not affiliated with OpenAI, Google, Anthropic, or DeepSeek.
 
 ## Features
 
@@ -17,7 +19,24 @@ This is an unofficial community project and is not affiliated with OpenAI, Googl
 - **Multi-root Data view**: `Tab` switches between Sessions and Data; with multiple providers enabled, Data starts at a virtual provider-root list (`$CODEX_HOME`, `$AGY_HOME`, `$CLAUDE_HOME`), `Enter` drills in, `h`/`←` navigates back
 - **Claude Code project-level `purge`**: inside Claude's `projects/` directory, press `d` on a project to run `claude purge --dry-run` preview first, then confirm `claude purge --yes` and prune matching in-memory sessions automatically
 - **Deletion policy** appears next to runtime state in `STATUS` and `DEL`. Codex and AGY main records use official commands. Claude transcripts and orphan AGY directories require explicit local opt-in.
-- **Resume & scriptable export**: press `r` to resume the selected session directly; supports `--plain` (TSV) and `--json` non-interactive output
+- **Resume & scriptable export**: press `r` to resume supported sessions; supports `--plain` (TSV) and `--json` non-interactive output
+
+## Find DeepSeek Harness conversations
+
+DSH is an opt-in, read-only source in v0.5.0. The default command still loads Codex, AGY and Claude Code. Add each desired source explicitly to mix them.
+
+```console
+codu --source dsh
+codu --source dsh -q "cwd:."
+codu --source codex --source agy --source claude --source dsh
+codu --source dsh --json
+```
+
+1. Search by title, ID or folder with `/`. Press `Enter` to check the first available user prompt. A star marks log modification time. Creation time is the fallback. Missing titles show the last eight ID characters.
+2. Press `c` on a DSH row or in details to copy the full ID on local macOS. Other platforms, remote terminals and clipboard failures show the full ID for manual copying. Paste it into DSH sidebar search. Check workspace and archive filters if needed.
+3. `r` shows guidance only. DSH never launches, sends a task, archives or deletes through codu. `--allow-local-delete` does not override this. Mixed batches skip DSH, and the DSH cursor blocks delete and archive even with other rows marked.
+
+Only local v4 `session.v4.jsonl[.zstd]` logs are supported. Listings use headers and compatible cached titles. Opening previews are bounded and may be unavailable for inherited, large or damaged logs. Runtime state is unknown. No DSH installation is required to browse existing files. Building from source requires a C compiler for the bundled Zstandard library.
 
 ## Requirements
 
@@ -55,7 +74,7 @@ brew install codu
 ## Quick start
 
 ```console
-# Browse sessions across all providers (codex, agy, claude)
+# Browse default providers (codex, agy, claude)
 codu
 
 # Filter to specific providers (repeatable)
@@ -86,7 +105,7 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | Argument | Description |
 | --- | --- |
 | `DIRECTORY` | Optional. Only list sessions with an exact matching working directory |
-| `--source <SOURCE>` | Filter providers (`codex` \| `agy` \| `claude`, repeatable; defaults to all) |
+| `--source <SOURCE>` | Repeat for codex, agy, claude or dsh. DSH is opt-in. |
 | `-q`, `--query` | Match all space-separated terms. Supports `src:`, `status:`, `state:`, `cwd:` and `del:` |
 | `--allow-local-delete` | Allow local deletion of Claude transcripts and AGY orphan directories |
 | `--plain` | Print tab-separated rows instead of opening the full-screen UI |
@@ -136,7 +155,7 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | --- | --- | --- |
 | `a` | Sessions | Archive / unarchive (applies only to Codex sessions; unsupported providers are skipped and reported) |
 | `d` | Sessions | Delete selected or marked sessions (routed by provider capability) |
-| `r` | Sessions | Suspend TUI and resume the current session (omits `cwd` when the recorded directory no longer exists) |
+| `r` | Sessions | Suspend TUI and resume the current session (omits `cwd` when the recorded directory no longer exists)  · DSH shows instructions only |
 | `d` | Data | On `action=会话`, jump to Sessions filtered to that provider sorted by size desc; on Claude `projects/<proj>`, run `purge` preview & cleanup |
 
 ### Delete confirmation
@@ -156,13 +175,14 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | `CODEX_HOME` / `CODEX_BIN` | Override Codex data directory (default `~/.codex`) or `codex` executable |
 | `AGY_HOME` / `AGY_BIN` | Override AGY data directory (default `~/.gemini/antigravity-cli`) or `agy` executable |
 | `CLAUDE_HOME` / `CLAUDE_BIN` | Root priority is `CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, then `~/.claude`. Official actions require a match with the CLI configuration root. |
+| `DSH_HOME` | DSH home, default `~/.dsh`. Data view is limited to `sessions/`. |
 | `CODU_TIMEOUT` | Timeout in seconds for non-interactive provider operations; default `30` |
 
 ## Output fields
 
 | Field | Meaning |
 | --- | --- |
-| `source` / `SOURCE` | Provider identifier: `codex`, `agy`, or `claude` |
+| `source` / `SOURCE` | `codex`, `agy`, `claude`, `dsh` |
 | `state` / `STATE` | Session state (`active`, `archived`, `local`) |
 | `status` | Provider status in JSON |
 | `runtime_state` / `STATUS` | TSV column 3 now reports running, idle, archived, orphan or unknown |

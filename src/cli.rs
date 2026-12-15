@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[command(
     name = "codu",
     version,
-    about = "列出本机保存的 Codex、AGY 和 Claude Code 会话，当前目录优先，组内按更新时间倒序排列。"
+    about = "浏览本地会话，当前目录优先。使用 --source dsh 只读浏览 DeepSeek Harness。"
 )]
 pub struct Cli {
     /// 仅列出工作目录与此路径完全匹配的会话；省略则列出全部会话
@@ -22,7 +22,7 @@ pub struct Cli {
     #[arg(long, conflicts_with = "json")]
     pub plain: bool,
 
-    /// 筛选来源（codex|agy|claude，可重复；默认全部）
+    /// 选择来源，可重复。默认 codex、agy、claude，DSH 需显式选择
     #[arg(long, value_enum, value_name = "SOURCE")]
     pub source: Vec<ProviderKind>,
 

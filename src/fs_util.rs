@@ -959,6 +959,7 @@ mod tests {
 
         let sessions = vec![
             Session {
+                dsh: None,
                 source: ProviderKind::Codex,
                 updated: Utc.timestamp_opt(100, 0).single().unwrap(),
                 state: "active".to_string(),
@@ -976,6 +977,7 @@ mod tests {
                 path: None,
             },
             Session {
+                dsh: None,
                 source: ProviderKind::Agy,
                 updated: Utc.timestamp_opt(100, 0).single().unwrap(),
                 state: "local".to_string(),
@@ -1228,6 +1230,7 @@ mod tests {
     fn test_compact_session_size_summary() {
         let sessions = vec![
             Session {
+                dsh: None,
                 source: ProviderKind::Codex,
                 updated: Utc.timestamp_opt(100, 0).single().unwrap(),
                 state: "active".to_string(),
@@ -1245,6 +1248,7 @@ mod tests {
                 path: None,
             },
             Session {
+                dsh: None,
                 source: ProviderKind::Agy,
                 updated: Utc.timestamp_opt(100, 0).single().unwrap(),
                 state: "local".to_string(),

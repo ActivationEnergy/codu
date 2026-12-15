@@ -13,6 +13,7 @@ pub enum ProviderKind {
     Codex,
     Agy,
     Claude,
+    Dsh,
 }
 
 impl ProviderKind {
@@ -22,6 +23,7 @@ impl ProviderKind {
             Self::Codex => "codex",
             Self::Agy => "agy",
             Self::Claude => "claude",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -31,6 +33,7 @@ impl ProviderKind {
             Self::Codex => "Codex",
             Self::Agy => "AGY",
             Self::Claude => "Claude Code",
+            Self::Dsh => "DSH",
         }
     }
 }
@@ -182,9 +185,23 @@ impl QuickFilter {
     }
 }
 
+/// Immutable discovery facts retained for DSH detail validation, never exported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshMetadata {
+    pub created: DateTime<Utc>,
+    pub root_id: Option<(u64, u64)>,
+    pub file_id: Option<(u64, u64)>,
+    pub seeded: bool,
+    pub history: usize,
+    pub cached_title: bool,
+    pub has_mtime: bool,
+}
+
 /// Displayable metadata for one discovered local session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Session {
+    #[serde(skip)]
+    pub dsh: Option<std::sync::Arc<DshMetadata>>,
     pub source: ProviderKind,
     pub updated: DateTime<Utc>,
     pub state: String,
@@ -228,6 +245,8 @@ pub struct DataEntry {
 /// Result of discovering sessions from a single provider.
 #[derive(Debug, Clone)]
 pub struct DiscoveryResult {
+    /// Only a verified, unchanged directory may reuse a stale snapshot after an I/O error.
+    pub unreadable_root: Option<(u64, u64)>,
     pub sessions: Vec<Session>,
     pub fallback_note: Option<String>,
 }
@@ -336,7 +355,7 @@ fn entry_name_lower(entry: &DataEntry) -> String {
 }
 
 fn evaluate_delete_mode(session: &Session, allow_local_delete: bool) -> DeleteMode {
-    if !is_safe_session_id(&session.session_id) {
+    if session.source == ProviderKind::Dsh || !is_safe_session_id(&session.session_id) {
         return DeleteMode::Unavailable;
     }
     if session.runtime_state == SessionRuntimeState::Running {
@@ -359,6 +378,7 @@ fn evaluate_delete_mode(session: &Session, allow_local_delete: bool) -> DeleteMo
 pub fn evaluate_delete_policy(session: &Session, allow_local_delete: bool) -> DeleteAssessment {
     let mode = evaluate_delete_mode(session, allow_local_delete);
     let reason = match mode {
+        DeleteMode::Unavailable if session.source == ProviderKind::Dsh => "DSH 当前只读，可复制 ID 到 DSH 侧栏搜索".to_string(),
         DeleteMode::Unavailable if !is_safe_session_id(&session.session_id) => {
             "会话 ID 包含非法字符，拒绝删除".to_string()
         }
@@ -378,6 +398,7 @@ pub fn evaluate_delete_policy(session: &Session, allow_local_delete: bool) -> De
             }
         }
         DeleteMode::NeedsLocalFlag => match session.source {
+            ProviderKind::Dsh => "DSH 当前只读".to_string(),
             ProviderKind::Agy => {
                 "仅剩 brain/ 残留目录；如需本地清理请加 --allow-local-delete".to_string()
             }
@@ -543,6 +564,8 @@ fn matches_query_term(session: &Session, term: &str, allow_local_delete: bool) -
         || contains_ci(&session.status, &needle)
         || contains_ci(session.runtime_state.as_str(), &needle)
         || contains_ci(del_label, &needle)
+        || (session.source == ProviderKind::Dsh
+            && (contains_ci("只读", &needle) || contains_ci("未探测", &needle)))
 }
 
 /// Filter sessions by optional source, quick filter, and multi-term search query, then sort.
@@ -654,6 +677,7 @@ mod tests {
         cwd: &str,
     ) -> Session {
         Session {
+            dsh: None,
             source,
             updated: Utc.timestamp_opt(secs, 0).single().unwrap(),
             state: "local".to_string(),

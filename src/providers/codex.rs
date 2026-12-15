@@ -738,6 +738,7 @@ fn session_from_thread(
     let runtime_state = map_codex_runtime_state(state, &status, is_shared);
 
     Some(Session {
+        dsh: None,
         source: ProviderKind::Codex,
         updated,
         state: state.to_string(),
@@ -1264,6 +1265,7 @@ impl CodexProvider {
                 let runtime_state = map_codex_runtime_state(state, &status, false);
 
                 let candidate = Session {
+                    dsh: None,
                     source: ProviderKind::Codex,
                     updated,
                     state: state.to_string(),
@@ -1451,6 +1453,7 @@ impl Provider for CodexProvider {
                 Ok(sessions) => {
                     client.close(true);
                     return DiscoveryResult {
+                        unreadable_root: None,
                         sessions,
                         fallback_note: None,
                     };
@@ -1472,6 +1475,7 @@ impl Provider for CodexProvider {
                         Ok(sessions) => {
                             client.close(true);
                             return DiscoveryResult {
+                                unreadable_root: None,
                                 sessions,
                                 fallback_note: None,
                             };
@@ -1491,6 +1495,7 @@ impl Provider for CodexProvider {
         // Tier 3: Local JSONL compatibility fallback.
         let sessions = self.discover_sessions_local(dir_ref, progress);
         DiscoveryResult {
+            unreadable_root: None,
             sessions,
             fallback_note: Some(errors.join("; ")),
         }
@@ -2619,6 +2624,7 @@ for raw in sys.stdin:
         );
 
         let make_sess = |id: &str, runtime_state: SessionRuntimeState| Session {
+            dsh: None,
             source: ProviderKind::Codex,
             updated: DateTime::<Utc>::from_timestamp(1733450000, 0).unwrap(),
             state: "active".to_string(),
@@ -2760,6 +2766,7 @@ for raw in sys.stdin:
         let provider =
             CodexProvider::with_config(dir.path().to_path_buf(), None, Duration::from_secs(5));
         let large_session = Session {
+            dsh: None,
             source: ProviderKind::Codex,
             updated: DateTime::<Utc>::from_timestamp(1733450000, 0).unwrap(),
             state: "active".to_string(),
@@ -2910,6 +2917,7 @@ for raw in sys.stdin:
             Duration::from_millis(180),
         );
         let sess = Session {
+            dsh: None,
             source: ProviderKind::Codex,
             updated: DateTime::<Utc>::from_timestamp(1733450000, 0).unwrap(),
             state: "active".to_string(),
@@ -3273,6 +3281,7 @@ exit 1
         assert!(sym_err.contains("符号链接"), "err={sym_err}");
 
         let sess = Session {
+            dsh: None,
             source: ProviderKind::Codex,
             updated: DateTime::<Utc>::from_timestamp(1733450000, 0).unwrap(),
             state: "active".to_string(),

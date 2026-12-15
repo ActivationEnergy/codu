@@ -254,6 +254,7 @@ mod tests {
         let long_title = "a".repeat(80);
         vec![
             Session {
+                dsh: None,
                 source: ProviderKind::Codex,
                 updated: t1,
                 state: "active".to_string(),
@@ -271,6 +272,7 @@ mod tests {
                 path: None,
             },
             Session {
+                dsh: None,
                 source: ProviderKind::Agy,
                 updated: t2,
                 state: "local".to_string(),
@@ -288,6 +290,7 @@ mod tests {
                 path: Some(PathBuf::from("/tmp/brain/sid-2")),
             },
             Session {
+                dsh: None,
                 source: ProviderKind::Claude,
                 updated: t3,
                 state: "local".to_string(),

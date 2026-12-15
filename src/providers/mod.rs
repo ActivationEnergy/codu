@@ -1,10 +1,12 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod dsh;
 
 pub use agy::AgyProvider;
 pub use claude::ClaudeProvider;
 pub use codex::CodexProvider;
+pub use dsh::DshProvider;
 
 use crate::fs_util::{BoundedPreviewLines, canonical_directory, find_in_path, home_dir};
 use crate::models::{
@@ -26,6 +28,16 @@ const PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Unified interface implemented by each local session provider (`codex`, `agy`, `claude`).
 pub trait Provider: Send + Sync {
+    /// Revalidate a local session before handing its ID to the clipboard.
+    fn copyable_id(&self, _session: &Session) -> Option<String> {
+        None
+    }
+
+    /// Providers with restricted storage may refuse generic recursive measurement.
+    fn data_root_is_safe(&self) -> bool {
+        true
+    }
+
     /// Stable provider identifier.
     fn kind(&self) -> ProviderKind;
 
@@ -299,6 +311,43 @@ where
     }
     out.extend(recent_tail);
     out
+}
+
+/// Discover enabled sources in parallel for both startup and refresh.
+/// A provider failure must be distinguishable from a valid empty result.
+pub fn discover_sources(
+    providers: &[Box<dyn Provider>],
+    only: Option<ProviderKind>,
+    directory: Option<&Path>,
+    progress: &(dyn Fn(String) + Sync),
+) -> Vec<(ProviderKind, DiscoveryResult)> {
+    thread::scope(|scope| {
+        let jobs: Vec<_> = providers
+            .iter()
+            .filter(|p| only.is_none_or(|k| p.kind() == k))
+            .map(|p| {
+                let kind = p.kind();
+                (
+                    kind,
+                    scope.spawn(move || {
+                        p.discover_sessions(directory, &|msg| {
+                            progress(format!("{}: {msg}", kind.label()))
+                        })
+                    }),
+                )
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|(kind, job)| {
+                let result = job.join().unwrap_or_else(|_| DiscoveryResult {
+                    sessions: vec![],
+                    unreadable_root: None,
+                    fallback_note: Some("来源扫描异常终止".into()),
+                });
+                (kind, result)
+            })
+            .collect()
+    })
 }
 
 /// Deduplicate CLI `--source` flags while preserving order, defaulting to all providers when empty.

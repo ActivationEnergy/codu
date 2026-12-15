@@ -1231,6 +1231,7 @@ impl Provider for ClaudeProvider {
                 .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
 
             let candidate = Session {
+                dsh: None,
                 source: ProviderKind::Claude,
                 updated,
                 state: "local".to_string(),
@@ -1308,6 +1309,7 @@ impl Provider for ClaudeProvider {
         let mut sessions: Vec<Session> = rows.into_values().collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated));
         DiscoveryResult {
+            unreadable_root: None,
             sessions,
             fallback_note,
         }
@@ -1538,6 +1540,7 @@ mod tests {
 
     fn make_session(id: &str, path: Option<PathBuf>) -> Session {
         Session {
+            dsh: None,
             source: ProviderKind::Claude,
             updated: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
             state: "local".to_string(),

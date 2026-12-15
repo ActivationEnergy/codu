@@ -1424,6 +1424,7 @@ impl Provider for AgyProvider {
             };
 
             sessions.push(Session {
+                dsh: None,
                 source: ProviderKind::Agy,
                 updated,
                 state: "local".to_string(),
@@ -1497,6 +1498,7 @@ impl Provider for AgyProvider {
             };
 
             sessions.push(Session {
+                dsh: None,
                 source: ProviderKind::Agy,
                 updated,
                 state,
@@ -1517,6 +1519,7 @@ impl Provider for AgyProvider {
 
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated));
         DiscoveryResult {
+            unreadable_root: None,
             sessions,
             fallback_note,
         }
@@ -1712,6 +1715,7 @@ mod tests {
 
     fn make_orphan_session(id: &str, path: Option<PathBuf>) -> Session {
         Session {
+            dsh: None,
             source: ProviderKind::Agy,
             updated: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
             state: "orphan".to_string(),
@@ -1912,6 +1916,7 @@ mod tests {
             true,
         );
         let session = Session {
+            dsh: None,
             source: ProviderKind::Agy,
             updated: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
             state: "local".to_string(),
@@ -2637,6 +2642,7 @@ exit 1
         );
 
         let make_idle = |id: &str| Session {
+            dsh: None,
             source: ProviderKind::Agy,
             updated: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
             state: "local".to_string(),
@@ -2850,6 +2856,7 @@ exit 1
 
         let provider = AgyProvider::with_config(root.path().to_path_buf(), None);
         let session = Session {
+            dsh: None,
             source: ProviderKind::Agy,
             updated: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
             state: "local".to_string(),

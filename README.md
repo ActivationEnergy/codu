@@ -2,22 +2,41 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-一个用 Rust 编写、面向本地 **Codex**、**AGY**（Antigravity）和 **Claude Code** 会话与数据目录的终端浏览器。它借鉴 `ncdu` 和 `top` 的交互方式，让你在单一界面中查看、筛选、排序和清理多工具会话，并逐层浏览各工具的数据目录。
+一个用 Rust 编写、面向本地 **Codex**、**AGY**（Antigravity）和 **Claude Code** 会话与数据目录的终端浏览器，另支持按需只读浏览 **DeepSeek Harness（DSH）**。它借鉴 `ncdu` 和 `top` 的交互方式，让你在单一界面中查看、筛选、排序和清理多工具会话，并逐层浏览各工具的数据目录。
+
+[四端功能矩阵、验证依据与使用边界](docs/capabilities.md) · [DeepSeek Harness（DSH）接入依据](docs/dsh-feasibility.md)
 
 > [!WARNING]
 > 本项目目前处于实验阶段。删除是永久操作；使用前请先阅读[安全模型](#安全模型)与[已知限制](#已知限制)。
 
-本项目不是 OpenAI、Google 或 Anthropic 官方项目，也不隶属于上述公司。
+本项目不是 OpenAI、Google、Anthropic 或 DeepSeek 官方项目，也不隶属于上述公司。
 
 ## 功能
 
 - **单二进制 Rust + `ratatui` 终端界面**：支持方向键与 `j` / `k` 导航，跨 macOS / Linux / Windows 终端
-- **智能排序**。并行扫描三端，当前目录的会话置顶，组内按更新时间倒序。无匹配时全局按时间倒序。
+- **智能排序**。并行扫描默认三端，当前目录的会话置顶，组内按更新时间倒序。无匹配时全局按时间倒序。
 - **快速定位**。按 `s` 切换来源，`f` 切换筛选，`/` 输入多个关键词。按 `Enter` 预览，详情内的 `r` 和 `d` 只操作当前会话。
 - **多根目录数据视图**：`Tab` 在会话与数据视图间切换；启用多个工具时，数据视图顶层列出各工具数据根目录（`$CODEX_HOME`、`$AGY_HOME`、`$CLAUDE_HOME`），`Enter` 进入逐层浏览，`h`/`←` 返回上级
 - **Claude Code 项目级清理（`purge`）**：在 Claude 数据视图进入 `projects/` 后，对具体项目按 `d` 先执行 `claude purge --dry-run` 预览，确认后执行 `claude purge --yes` 并同步移除内存中的对应会话
 - **删除方式**。列表中 `STATUS` 显示运行状态，`DEL` 显示删除条件。Codex 和 AGY 主记录使用官方接口，Claude 单会话文件及 AGY 孤儿目录需要显式本地授权。
-- **会话恢复与导出**：按 `r` 直接恢复选中会话；支持 `--plain`（TSV）与 `--json` 非交互输出
+- **会话恢复与导出**：按 `r` 恢复支持直接打开的会话；支持 `--plain`（TSV）与 `--json` 非交互输出
+
+## 找回 DeepSeek Harness 对话
+
+v0.5.0 新增 DSH 只读来源。默认仍加载 Codex、AGY 和 Claude Code。混合浏览时请显式列出需要的来源。
+
+```console
+codu --source dsh
+codu --source dsh -q "cwd:. 导出"
+codu --source codex --source agy --source claude --source dsh
+codu --source dsh --json
+```
+
+1. 按 `/` 搜标题、目录或 ID。按 `Enter` 核对开场提问。带星号的是日志修改时间，缺失时按创建时间排序。没有可信标题时显示 ID 末 8 位。
+2. 本地 macOS 在 DSH 列表或详情按 `c` 复制完整 ID。远程终端、其他系统或剪贴板失败时，可从详情手动选取。粘贴到 DSH 侧栏搜索，找不到时检查工作区和归档筛选。
+3. `r` 只显示查找说明。codu 不启动 DSH、不发起任务、不修改归档或删除日志。开启 `--allow-local-delete` 也不例外。混合批次跳过 DSH，光标在 DSH 上时不会归档或删除其他标记项。
+
+仅支持本地 v4 格式的 `session.v4.jsonl[.zstd]`。列表读取头部与兼容的标题缓存。继承记录、超限或损坏的日志可能无法展示开场提问。运行状态未探测。只读浏览无需安装 DSH，源码构建需要 C 编译器以编译随包提供的 Zstandard 库。
 
 ## 要求
 
@@ -55,7 +74,7 @@ brew install codu
 ## 快速开始
 
 ```console
-# 浏览全部工具（codex、agy、claude）的会话
+# 浏览默认工具（codex、agy、claude）的会话
 codu
 
 # 仅浏览指定来源（可重复）
@@ -86,7 +105,7 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | 参数 | 说明 |
 | --- | --- |
 | `DIRECTORY` | 可选。仅列出工作目录完全匹配的会话 |
-| `--source <SOURCE>` | 筛选来源（`codex` \| `agy` \| `claude`，可重复；默认全部） |
+| `--source <SOURCE>` | 可重复选择 codex、agy、claude 或 dsh。默认不加载 DSH。 |
 | `-q`, `--query` | 空格分隔的条件同时生效，支持 `src:`、`status:`、`state:`、`cwd:`、`del:` |
 | `--allow-local-delete` | 授权本地删除 Claude 单会话文件和 AGY 孤儿目录 |
 | `--plain` | 输出制表符分隔列表，不进入全屏界面 |
@@ -136,7 +155,7 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | --- | --- | --- |
 | `a` | 会话 | 归档 / 恢复（仅作用于支持归档的 Codex 会话，其余自动跳过并报告数量） |
 | `d` | 会话 | 删除选中或全部已标记会话（按工具能力分流确认） |
-| `r` | 会话 | 暂挂 TUI 并恢复当前会话（工作目录不存在时自动回退为无 cwd 启动） |
+| `r` | 会话 | 暂挂 TUI 并恢复当前会话（工作目录不存在时自动回退为无 cwd 启动）  · DSH 仅显示查找提示 |
 | `d` | 数据 | `action=会话` 跳转对应工具的会话视图（按大小倒序）；Claude `projects/<proj>` 执行 `purge` 预览与清理 |
 
 ### 删除确认
@@ -156,13 +175,14 @@ Usage: codu [OPTIONS] [DIRECTORY]
 | `CODEX_HOME` / `CODEX_BIN` | 覆盖 Codex 数据目录（默认 `~/.codex`）或 `codex` 可执行文件 |
 | `AGY_HOME` / `AGY_BIN` | 覆盖 AGY 数据目录（默认 `~/.gemini/antigravity-cli`）或 `agy` 可执行文件 |
 | `CLAUDE_HOME` / `CLAUDE_BIN` | 浏览根目录依次取 `CLAUDE_HOME`、`CLAUDE_CONFIG_DIR`、`~/.claude`。与 CLI 实际配置目录不一致时禁用官方操作。 |
+| `DSH_HOME` | DSH 根目录，默认 `~/.dsh`。数据视图限定在 `sessions/`。 |
 | `CODU_TIMEOUT` | 非交互子进程与 app-server 操作超时秒数；默认 `30` |
 
 ## 输出字段
 
 | 字段 | 含义 |
 | --- | --- |
-| `source` / `SOURCE` | 来源工具：`codex`、`agy` 或 `claude` |
+| `source` / `SOURCE` | `codex`, `agy`, `claude`, `dsh` |
 | `state` / `STATE` | 会话状态（如 `active`、`archived`、`local`） |
 | `status` | 来源状态，仅 JSON |
 | `runtime_state` / `STATUS` | TSV 第 3 列已改为规范状态，包含 running、idle、archived、orphan、unknown |

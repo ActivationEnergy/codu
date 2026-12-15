@@ -5,7 +5,9 @@ use codu::models::{
     ProviderKind, QuickFilter, Session, SortKey, annotate_current_dir, filter_and_sort_sessions,
 };
 use codu::output::{StartupProgress, write_json, write_tsv};
-use codu::providers::{AgyProvider, ClaudeProvider, CodexProvider, Provider, deduplicate_sources};
+use codu::providers::{
+    AgyProvider, ClaudeProvider, CodexProvider, DshProvider, Provider, deduplicate_sources,
+};
 use codu::tui::run_tui;
 use std::cmp::Reverse;
 use std::io::{self, IsTerminal};
@@ -18,6 +20,7 @@ fn build_providers(sources: &[ProviderKind]) -> Vec<Box<dyn Provider>> {
             match kind {
                 ProviderKind::Codex => Box::new(CodexProvider::from_env()),
                 ProviderKind::Agy => Box::new(AgyProvider::from_env()),
+                ProviderKind::Dsh => Box::new(DshProvider::from_env()),
                 ProviderKind::Claude => Box::new(ClaudeProvider::from_env()),
             }
         })
@@ -37,35 +40,20 @@ fn run() -> io::Result<()> {
     progress.update("正在并行扫描本地会话...");
 
     let directory = cli.directory.as_deref();
-    let results = std::thread::scope(|scope| {
-        let handles: Vec<_> = providers
-            .iter()
-            .map(|provider| {
-                let progress_ref = &progress;
-                scope.spawn(move || {
-                    let label = provider.label();
-                    let res = provider.discover_sessions(directory, &|msg| {
-                        progress_ref.update(format!("{label}: {msg}"));
-                    });
-                    (label, res)
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect::<Vec<_>>()
-    });
-
+    let results =
+        codu::providers::discover_sources(&providers, None, directory, &|msg| progress.update(msg));
     drop(progress);
 
     let mut sessions: Vec<Session> = Vec::new();
-    for (label, res) in results {
-        if cli.verbose
+    let mut dsh_note = None;
+    for (kind, res) in results {
+        if kind == ProviderKind::Dsh {
+            dsh_note = res.fallback_note.clone();
+        }
+        if (cli.verbose || (kind == ProviderKind::Dsh && !interactive))
             && let Some(note) = res.fallback_note
         {
-            eprintln!("[{label}] {note}");
+            eprintln!("[{}] {note}", kind.label());
         }
         sessions.extend(res.sessions);
     }
@@ -97,6 +85,7 @@ fn run() -> io::Result<()> {
             cli.directory.clone(),
             launch_cwd,
             cli.query.unwrap_or_default(),
+            dsh_note,
         )?;
     }
 
