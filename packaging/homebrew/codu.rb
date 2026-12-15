@@ -1,34 +1,27 @@
 # typed: strict
 # frozen_string_literal: true
 
-# Homebrew formula for the codu session and data browser.
 class Codu < Formula
-  include Language::Python::Virtualenv
-
-  desc "Browse local Codex sessions and data in an ncdu-style TUI"
+  desc "Browse and clean local Codex, AGY and Claude Code sessions in the terminal"
   homepage "https://github.com/ActivationEnergy/codu"
-  url "https://raw.githubusercontent.com/ActivationEnergy/codu/v0.3.6/codu.py"
-  version "0.3.6"
-  sha256 "a89bdc9851641c95aeed1878561b714e52333642cd0fee3b879f0ac242fd8858"
+  url "https://github.com/ActivationEnergy/codu/archive/refs/tags/v0.4.0.tar.gz"
+  version "0.4.0"
+  sha256 "9507a2d42766e61b637fab5692d9c233334bda7d490fa679143155a8e4d43b19"
   license "MIT"
 
-  depends_on "python@3.14"
-
-  resource "websocket-client" do
-    url "https://files.pythonhosted.org/packages/d5/d2/cc4dc1271e464942db7ee278baae2daa99ee77cb2af744025c04da585a3e/websocket_client-1.9.2-py3-none-any.whl"
-    sha256 "e1a673830a9c7bfa47b1cd3d5e4178f4c9651d80a4eab02c9c23a1c3ec6250ce"
-  end
+  depends_on "rust" => :build
 
   def install
-    venv = virtualenv_create(libexec, "python3.14", system_site_packages: false)
-    venv.pip_install resource("websocket-client")
-    inreplace "codu.py", "#!/usr/bin/env python3", "#!#{libexec}/bin/python"
-    bin.install "codu.py" => "codu"
+    system "cargo", "install", *std_cargo_args
   end
 
   test do
-    system libexec/"bin/python", "-c", "from websocket import create_connection"
-    assert_match "codu 0.3.6", shell_output("#{bin}/codu --version")
-    assert_match "usage: codu", shell_output("#{bin}/codu --help")
+    assert_match "codu #{version}", shell_output("#{bin}/codu --version")
+    (testpath/"agy/brain/example").mkpath
+    ENV["AGY_HOME"] = (testpath/"agy").to_s
+    sessions = JSON.parse(shell_output("#{bin}/codu --source agy --json -q status:orphan"))
+    assert_equal 1, sessions.length
+    assert_equal "example", sessions.first.fetch("session_id")
+    assert_equal "needs_local_flag", sessions.first.fetch("delete_mode")
   end
 end
